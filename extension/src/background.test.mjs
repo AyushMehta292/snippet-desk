@@ -3,11 +3,10 @@ import test from "node:test";
 
 // Loads a fresh copy of background.js against a fake `chrome` and a fake dashboard server.
 let loads = 0;
-async function setup({ server } = {}) {
-  const local = {};
-  const session = {};
+async function setup({ server, local = {}, session = {} } = {}) {
   const area = (o) => ({
     async get(keys) {
+      if (keys == null) return { ...o };
       return Object.fromEntries([].concat(keys).filter((k) => k in o).map((k) => [k, o[k]]));
     },
     async set(v) {
@@ -55,20 +54,21 @@ async function setup({ server } = {}) {
   return { local, session, send, press, tabMessages, fetches };
 }
 
-const alice = { token: "tok-alice", email: "alice@x.com", snippets: [{ id: "1", name: "A", shortcut: ";a", body: "ALICE SECRET" }] };
-const bob = { token: "tok-bob", email: "bob@x.com", snippets: [] };
+const alice = { id: "u-alice", token: "tok-alice", email: "alice@x.com", snippets: [{ id: "1", name: "A", shortcut: ";a", body: "ALICE SECRET" }] };
+const bob = { id: "u-bob", token: "tok-bob", email: "bob@x.com", snippets: [] };
 
 // Minimal fake of the dashboard API: login by password, sync by bearer token.
 function dashboard(accounts = { "alice@x.com": alice, "bob@x.com": bob }) {
-  const state = { revoked: [], syncStatus: 200 };
+  const state = { revoked: [], syncStatus: 200, logins: [], syncs: [], versions: true };
   const fn = async (url, init) => {
     const path = new URL(url).pathname;
     const auth = init.headers?.Authorization || "";
     if (path === "/api/auth/login") {
       const body = JSON.parse(init.body);
+      state.logins.push({ body, credentials: init.credentials });
       const account = accounts[body.email];
       if (!account || body.password !== "password1") return { status: 401, body: { error: "Wrong email or password." } };
-      return { status: 200, body: { token: account.token, user: { email: account.email } } };
+      return { status: 200, body: { token: account.token, user: { id: account.id, email: account.email }, deviceId: body.deviceId } };
     }
     if (path === "/api/auth/logout") {
       state.revoked.push(auth);
@@ -78,7 +78,25 @@ function dashboard(accounts = { "alice@x.com": alice, "bob@x.com": bob }) {
       if (state.syncStatus !== 200) return { status: state.syncStatus, body: { error: "Sign in required." } };
       const account = Object.values(accounts).find((a) => `Bearer ${a.token}` === auth);
       if (!account) return { status: 401, body: { error: "Sign in required." } };
-      return { status: 200, body: { seq: 0, command: null, snippets: structuredClone(account.snippets), settings: {} } };
+      const body = JSON.parse(init.body);
+      state.syncs.push({ body, credentials: init.credentials });
+      if (!state.versions) {
+        return { status: 200, body: { seq: 0, command: null, snippets: structuredClone(account.snippets), settings: {} } };
+      }
+      const version = `v-${account.id}-${JSON.stringify(account.snippets).length}-${account.snippets.length}`;
+      const unchanged = body.snippetsVersion === version;
+      return {
+        status: 200,
+        body: {
+          seq: 0,
+          command: null,
+          ...(unchanged ? { snippetsUnchanged: true } : { snippets: structuredClone(account.snippets) }),
+          snippetsVersion: version,
+          settings: {},
+          userId: account.id,
+          deviceId: "dev",
+        },
+      };
     }
     return { status: 404, body: {} };
   };
@@ -87,6 +105,8 @@ function dashboard(accounts = { "alice@x.com": alice, "bob@x.com": bob }) {
 }
 
 const BASE = "https://desk.example";
+// Everything in storage except the install's device identity, which is meant to survive.
+const accountKeys = (local) => Object.fromEntries(Object.entries(local).filter(([k]) => k !== "deviceId" && k !== "deviceName"));
 async function signInAs(t, who, password = "password1") {
   const res = await t.send({ type: "login", baseUrl: BASE, email: who, password });
   assert.equal(res.ok, true);
@@ -129,9 +149,10 @@ test("lastBody saved by a real start command is cleared on logout (memory and st
     },
   });
   await signInAs(t, "alice@x.com");
-  assert.equal(t.local.lastBody, "ALICE SECRET");
-  await t.send({ type: "logout" });
+  assert.equal(t.local["u:u-alice:lastBody"], "ALICE SECRET", "lastBody is stored under the account's namespace");
   assert.equal("lastBody" in t.local, false);
+  await t.send({ type: "logout" });
+  assert.deepEqual(Object.keys(t.local).filter((k) => k.startsWith("u:")), []);
   t.tabMessages.length = 0;
   await t.press();
   assert.equal(startMessages(t).length, 0, "signed-out shortcut must not type anything");
@@ -214,7 +235,7 @@ test("a failed login leaves the saved server, email and token untouched", async 
   assert.equal(t.local.email, "alice@x.com");
   assert.equal(t.local.token, "tok-alice");
   const state = await t.send({ type: "get-state" });
-  assert.deepEqual(state, { email: "alice@x.com", baseUrl: BASE, signedIn: true });
+  assert.deepEqual({ ...state, deviceName: undefined }, { email: "alice@x.com", baseUrl: BASE, signedIn: true, deviceName: undefined });
   // The only request went to the typed URL, and it carried no bearer token.
   assert.equal(t.fetches.length, 1);
   assert.equal(t.fetches[0].init.headers.Authorization, undefined);
@@ -234,7 +255,7 @@ test("an unreachable address on login changes nothing", async () => {
   });
   const res = await t.send({ type: "login", baseUrl: "https://down.example", email: "a@x.com", password: "password1" });
   assert.equal(res.ok, false);
-  assert.deepEqual(t.local, {});
+  assert.deepEqual(accountKeys(t.local), {});
 });
 
 test("login rejects addresses that are not http(s) URLs without any request", async () => {
@@ -244,7 +265,7 @@ test("login rejects addresses that are not http(s) URLs without any request", as
     assert.equal(res.ok, false, bad);
   }
   assert.equal(t.fetches.length, 0);
-  assert.deepEqual(t.local, {});
+  assert.deepEqual(accountKeys(t.local), {});
 });
 
 test("a successful login on a new server ends the old server's session there", async () => {
@@ -282,4 +303,228 @@ test("a sync that was in flight during logout cannot bring snippets back", async
   const reply = await pending;
   assert.deepEqual({ ok: reply.ok, reason: reply.reason }, { ok: false, reason: "signed-out" });
   assert.equal(reply.snippets, undefined);
+});
+
+// ---- devices, per-account storage, snippet versions ----
+
+test("each install gets a stable device id that survives sign-out and restarts", async () => {
+  const server = dashboard();
+  const t = await setup({ server });
+  await t.send({ type: "get-state" });
+  const id = t.local.deviceId;
+  assert.match(id, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.ok(t.local.deviceName);
+  await signInAs(t, "alice@x.com");
+  await t.send({ type: "logout" });
+  assert.equal(t.local.deviceId, id, "sign-out keeps the device id");
+  const again = await setup({ server, local: t.local });
+  await again.send({ type: "get-state" });
+  assert.equal(again.local.deviceId, id, "a worker restart keeps the device id");
+});
+
+test("login identifies the device and never sends or stores cookies", async () => {
+  const server = dashboard();
+  const t = await setup({ server });
+  await signInAs(t, "alice@x.com");
+  const login = server.state.logins.at(-1);
+  assert.equal(login.body.client, "extension");
+  assert.equal(login.body.deviceId, t.local.deviceId);
+  assert.equal(typeof login.body.deviceName, "string");
+  assert.equal(login.credentials, "omit");
+  assert.equal(server.state.syncs.at(-1).credentials, "omit");
+  assert.equal(server.state.syncs.at(-1).body.deviceId, t.local.deviceId);
+  assert.equal(t.local.userId, "u-alice");
+});
+
+test("switching users in one install leaves nothing of the first user readable", async () => {
+  const base = dashboard();
+  const t = await setup({
+    server: async (url, init) => {
+      const r = await base(url, init);
+      if (new URL(url).pathname === "/api/agent/sync" && r.status === 200 && init.headers.Authorization === "Bearer tok-alice") {
+        return { status: 200, body: { ...r.body, seq: 1, command: { action: "start", body: "ALICE SECRET" } } };
+      }
+      return r;
+    },
+  });
+  await signInAs(t, "alice@x.com");
+  assert.ok(JSON.stringify(t.local).includes("ALICE SECRET"));
+  await signInAs(t, "bob@x.com");
+  const dump = JSON.stringify({ local: t.local, session: t.session });
+  assert.equal(dump.includes("ALICE SECRET"), false, "no Alice text anywhere in storage");
+  assert.equal(dump.includes("u-alice"), false, "no Alice keys or ids in storage");
+  assert.equal(dump.includes("alice@x.com"), false, "no Alice email in storage");
+  const tick = await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.deepEqual(tick.snippets, []);
+});
+
+test("snippet bodies are never written to extension storage", async () => {
+  const t = await setup({ server: dashboard() });
+  await signInAs(t, "alice@x.com");
+  await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.equal(JSON.stringify(t.local).includes("ALICE SECRET"), false);
+  assert.equal(JSON.stringify(t.session).includes("ALICE SECRET"), false);
+});
+
+test("snippets are not re-sent when unchanged, by the server or to the page", async () => {
+  const accounts = { "alice@x.com": { ...alice, snippets: [...alice.snippets] } };
+  const server = dashboard(accounts);
+  const t = await setup({ server });
+  const first = await signInAs(t, "alice@x.com");
+  assert.equal(first.snippets.length, 1);
+  assert.ok(first.snippetsVersion);
+  assert.equal(server.state.syncs.at(-1).body.snippetsVersion, undefined, "first sync asks for everything");
+
+  // The page already has this version: no list in the reply, and the server was asked with the version.
+  const second = await t.send({ type: "tick", presence: { sessionState: "idle" }, snippetsVersion: first.snippetsVersion });
+  assert.equal(server.state.syncs.at(-1).body.snippetsVersion, first.snippetsVersion);
+  assert.equal(second.ok, true);
+  assert.equal("snippets" in second, false);
+
+  // A page that just loaded (no version) still gets the cached list, without a server resend.
+  const fresh = await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.deepEqual(fresh.snippets.map((s) => s.body), ["ALICE SECRET"]);
+
+  // The server-side list changes: everyone gets the new list.
+  accounts["alice@x.com"].snippets.push({ id: "2", name: "B", shortcut: ";b", body: "SECOND" });
+  const changed = await t.send({ type: "tick", presence: { sessionState: "idle" }, snippetsVersion: first.snippetsVersion });
+  assert.equal(changed.snippets.length, 2);
+  assert.notEqual(changed.snippetsVersion, first.snippetsVersion);
+});
+
+test("against an older server without versions, pages still get snippets every tick", async () => {
+  const server = dashboard();
+  server.state.versions = false;
+  const t = await setup({ server });
+  await signInAs(t, "alice@x.com");
+  const tick = await t.send({ type: "tick", presence: { sessionState: "idle" }, snippetsVersion: "" });
+  assert.equal(tick.snippets.length, 1);
+});
+
+test("a sync answered for a different account than this install knows wipes everything", async () => {
+  const base = dashboard();
+  let swap = false;
+  const t = await setup({
+    server: async (url, init) => {
+      const r = await base(url, init);
+      if (swap && new URL(url).pathname === "/api/agent/sync") return { status: 200, body: { ...r.body, userId: "u-mallory" } };
+      return r;
+    },
+  });
+  await signInAs(t, "alice@x.com");
+  swap = true;
+  const tick = await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.deepEqual({ ok: tick.ok, reason: tick.reason }, { ok: false, reason: "signed-out" });
+  assert.deepEqual(accountKeys(t.local), { baseUrl: BASE }, "only the server address is left");
+});
+
+test("upgrading from an older version drops un-namespaced data and learns the account id", async () => {
+  const server = dashboard();
+  const t = await setup({
+    server,
+    local: { token: "tok-alice", email: "alice@x.com", baseUrl: BASE, lastBody: "OLD TEXT", lastSeq: 4 },
+  });
+  await t.send({ type: "get-state" });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal("lastBody" in t.local, false);
+  assert.equal("lastSeq" in t.local, false);
+  const tick = await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.equal(tick.ok, true);
+  assert.equal(t.local.userId, "u-alice");
+});
+
+test("a revoked device (401 on sync) signs out and wipes, keeping only its device id", async () => {
+  const server = dashboard();
+  const t = await setup({ server });
+  await signInAs(t, "alice@x.com");
+  const id = t.local.deviceId;
+  server.state.syncStatus = 401;
+  await t.send({ type: "tick", presence: { sessionState: "idle" } });
+  assert.equal(t.local.deviceId, id);
+  assert.deepEqual(Object.keys(accountKeys(t.local)).sort(), ["baseUrl", "email"]);
+});
+
+// ---- delivery speed ----
+
+test("ticks that arrive during a slow sync share one follow-up sync instead of piling up", async () => {
+  const base = dashboard();
+  let calls = 0;
+  const t = await setup({
+    server: async (url, init) => {
+      if (new URL(url).pathname === "/api/agent/sync") {
+        calls += 1;
+        await new Promise((r) => setTimeout(r, 60));
+      }
+      return base(url, init);
+    },
+  });
+  await signInAs(t, "alice@x.com");
+  calls = 0;
+  const replies = await Promise.all(Array.from({ length: 12 }, () => t.send({ type: "tick", presence: { sessionState: "idle" } })));
+  assert.ok(replies.every((r) => r.ok), "every tick gets an answer");
+  assert.ok(calls <= 2, `12 ticks made ${calls} syncs`);
+});
+
+test("a command returned by a shared sync is handed only to the frame it was meant for", async () => {
+  const base = dashboard();
+  let once = true;
+  const t = await setup({
+    server: async (url, init) => {
+      const r = await base(url, init);
+      if (new URL(url).pathname === "/api/agent/sync" && r.status === 200 && once && init.headers.Authorization) {
+        await new Promise((res) => setTimeout(res, 30));
+        if (JSON.parse(init.body).lastSeq === 0 && sendCommand) {
+          once = false;
+          return { status: 200, body: { ...r.body, seq: 1, command: { action: "pause" } } };
+        }
+      }
+      return r;
+    },
+  });
+  let sendCommand = false;
+  await signInAs(t, "alice@x.com"); // focus is tab 7 frame 0
+  sendCommand = true;
+  // tab 9 ticks first, tabs 7 and 8 wait for the same follow-up sync, which runs for the newest sender (tab 7).
+  const a = t.send({ type: "tick", presence: { sessionState: "idle" } }, { tab: { id: 9 }, frameId: 0 });
+  const b = t.send({ type: "tick", presence: { sessionState: "idle" } }, { tab: { id: 8 }, frameId: 0 });
+  const c = t.send({ type: "tick", presence: { sessionState: "idle" } }, { tab: { id: 7 }, frameId: 0 });
+  const [ra, rb, rc] = await Promise.all([a, b, c]);
+  const withCommand = [ra, rb, rc].filter((r) => r.command);
+  assert.ok(withCommand.length <= 1, "at most one frame gets the command inline");
+  if (withCommand.length === 1) assert.equal(withCommand[0], rc);
+});
+
+test("with no focused page, the worker keeps syncing so a command reaches a background tab within a second", async () => {
+  const base = dashboard();
+  let pending = null;
+  const t = await setup({
+    server: async (url, init) => {
+      const r = await base(url, init);
+      if (pending && new URL(url).pathname === "/api/agent/sync" && r.status === 200) {
+        const command = pending;
+        pending = null;
+        return { status: 200, body: { ...r.body, seq: 1, command } };
+      }
+      return r;
+    },
+  });
+  await signInAs(t, "alice@x.com");
+  t.tabMessages.length = 0;
+  pending = { action: "start", body: "FROM THE DASHBOARD" };
+  const started = Date.now();
+  while (Date.now() - started < 1500 && !startMessages(t).length) await new Promise((r) => setTimeout(r, 25));
+  const elapsed = Date.now() - started;
+  assert.equal(startMessages(t).length, 1, "the command was delivered to the background tab");
+  assert.equal(startMessages(t)[0].tabId, 7);
+  assert.ok(elapsed < 1000, `took ${elapsed} ms`);
+  console.log(`# background delivery took ${elapsed} ms`);
+});
+
+test("every extension request goes out without cookies (login, sync, logout)", async () => {
+  const t = await setup({ server: dashboard() });
+  await signInAs(t, "alice@x.com");
+  await t.send({ type: "logout" });
+  const auth = t.fetches.filter((f) => /\/api\/(auth|agent)\//.test(f.url));
+  assert.ok(auth.length >= 3);
+  assert.deepEqual([...new Set(auth.map((f) => f.init.credentials))], ["omit"]);
 });

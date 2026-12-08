@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
 import { withJsonErrors } from "@/lib/api";
 import { isUniqueConstraint, sql, type SnippetRow } from "@/lib/db";
-import { listSnippets, readJson, toPublicSnippet } from "@/lib/snippets";
+import { listSnippets, quotaError, readJson, toPublicSnippet } from "@/lib/snippets";
 import { parseSnippet, prefixWarning } from "@/lib/validators";
 
 export const runtime = "nodejs";
@@ -27,6 +27,8 @@ export const POST = withJsonErrors(async (request: Request) => {
   if (taken.some((item) => item.shortcut === parsed.value.shortcut)) {
     return Response.json({ error: "That shortcut is already used." }, { status: 409 });
   }
+  const overQuota = await quotaError(user.id, parsed.value.body);
+  if (overQuota) return Response.json({ error: overQuota, code: "quota" }, { status: 400 });
 
   const now = Date.now();
   const id = randomUUID();

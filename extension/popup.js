@@ -1,5 +1,6 @@
 const status = document.querySelector("#status");
 const connected = document.querySelector("#connected");
+const device = document.querySelector("#device");
 const form = document.querySelector("#login");
 const baseInput = document.querySelector("#base");
 const emailInput = document.querySelector("#email");
@@ -33,6 +34,10 @@ chrome.runtime.sendMessage({ type: "get-state" }, (state) => {
   if (chrome.runtime.lastError || !state) {
     showSignedOut();
     return;
+  }
+  if (state.deviceName) {
+    device.textContent = `This device: ${state.deviceName}`;
+    device.hidden = false;
   }
   if (state.signedIn) showSignedIn(state.email, state.baseUrl);
   else showSignedOut(state.baseUrl, state.email);

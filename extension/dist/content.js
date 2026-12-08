@@ -627,6 +627,7 @@
   // extension/src/content.js
   var settings = { ...DEFAULT_SETTINGS };
   var snippets = [];
+  var snippetsVersion = "";
   var remembered = null;
   var session = new TypingSession();
   var busy = false;
@@ -973,6 +974,7 @@
   function forgetAccount() {
     signOutCount += 1;
     snippets = [];
+    snippetsVersion = "";
     settings = { ...DEFAULT_SETTINGS };
     if (session.mode === "typing" || session.mode === "paused") {
       session.stop();
@@ -996,14 +998,17 @@
     presence.host = location.host;
     try {
       const signOutsBefore = signOutCount;
-      const response = await chrome.runtime.sendMessage({ type: "tick", presence: { ...presence } });
+      const response = await chrome.runtime.sendMessage({ type: "tick", presence: { ...presence }, snippetsVersion });
       if (isSignedOutReply(response)) {
         forgetAccount();
         return;
       }
       if (!response?.ok || signOutsBefore !== signOutCount) return;
       if (response.settings) settings = { ...DEFAULT_SETTINGS, ...response.settings };
-      if (Array.isArray(response.snippets)) snippets = response.snippets;
+      if (Array.isArray(response.snippets)) {
+        snippets = response.snippets;
+        snippetsVersion = typeof response.snippetsVersion === "string" ? response.snippetsVersion : "";
+      }
       if (response.command) applyCommand(response.command);
     } catch {
     }

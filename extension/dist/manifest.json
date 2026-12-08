@@ -3,7 +3,7 @@
   "name": "Snippet Desk",
   "version": "1.0.0",
   "description": "Types saved snippets into the field you are writing in.",
-  "permissions": ["storage", "tabs", "windows"],
+  "permissions": ["storage", "tabs", "windows", "alarms"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js",

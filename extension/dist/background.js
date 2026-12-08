@@ -32,24 +32,103 @@ var DEFAULT_SETTINGS = {
   expandTrigger: "immediate"
 };
 
+// extension/src/device.js
+var OS_NAMES = [
+  [/windows/i, "Windows"],
+  [/mac ?os|macintosh|mac os x/i, "macOS"],
+  [/cros|chrome ?os/i, "ChromeOS"],
+  [/android/i, "Android"],
+  [/linux/i, "Linux"]
+];
+var BROWSER_NAMES = [
+  ["Microsoft Edge", "Edge"],
+  ["Brave", "Brave"],
+  ["Opera", "Opera"],
+  ["Vivaldi", "Vivaldi"],
+  ["Google Chrome", "Chrome"],
+  ["Chromium", "Chromium"]
+];
+function deviceNameFrom(uaData, userAgent = "") {
+  const brands = Array.isArray(uaData?.brands) ? uaData.brands.map((b) => String(b?.brand || "")) : [];
+  let browser = "";
+  for (const [brand, name] of BROWSER_NAMES) {
+    if (brands.includes(brand)) {
+      browser = name;
+      break;
+    }
+  }
+  if (!browser) {
+    if (/Edg\//.test(userAgent)) browser = "Edge";
+    else if (/OPR\//.test(userAgent)) browser = "Opera";
+    else if (/Chrome\//.test(userAgent)) browser = "Chrome";
+    else browser = "Browser";
+  }
+  const platform = String(uaData?.platform || "") || userAgent;
+  let os = "";
+  for (const [pattern, name] of OS_NAMES) {
+    if (pattern.test(platform)) {
+      os = name;
+      break;
+    }
+  }
+  return os ? `${browser} on ${os}` : browser;
+}
+function newDeviceId() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+var DEVICE_ID = /^[A-Za-z0-9_-]{8,64}$/;
+async function ensureDevice(storage, nav = globalThis.navigator) {
+  const stored = await storage.get(["deviceId", "deviceName"]);
+  let deviceId2 = typeof stored.deviceId === "string" && DEVICE_ID.test(stored.deviceId) ? stored.deviceId : "";
+  const deviceName2 = stored.deviceName || deviceNameFrom(nav?.userAgentData, nav?.userAgent || "");
+  if (!deviceId2) {
+    deviceId2 = newDeviceId();
+    await storage.set({ deviceId: deviceId2, deviceName: deviceName2 });
+  } else if (!stored.deviceName) {
+    await storage.set({ deviceName: deviceName2 });
+  }
+  return { deviceId: deviceId2, deviceName: deviceName2 };
+}
+
 // extension/src/background.js
 var DEFAULT_BASE = "https://snippet-desk.vercel.app";
 var token = null;
 var baseUrl = DEFAULT_BASE;
 var email = "";
+var userId = "";
+var deviceId = "";
+var deviceName = "";
 var lastSeq = 0;
 var lastFocus = null;
 var activeFrame = null;
 var lastBody = "";
 var snippets = [];
+var snippetsVersion = "";
 var notice = "";
 var live = idleLive();
 var accountEpoch = 0;
 function idleLive() {
   return { sessionState: "idle", detail: "", progressIndex: 0, progressTotal: 0 };
 }
-var ACCOUNT_LOCAL_KEYS = ["lastBody"];
+var ACCOUNT_LOCAL_KEYS = ["lastBody", "lastSeq", "userId"];
 var ACCOUNT_SESSION_KEYS = ["lastFocus", "activeFrame"];
+var USER_PREFIX = "u:";
+function userKey(name) {
+  return userId ? `${USER_PREFIX}${userId}:${name}` : "";
+}
+function saveForUser(values) {
+  if (!userId) return Promise.resolve();
+  const namespaced = {};
+  for (const [name, value] of Object.entries(values)) namespaced[userKey(name)] = value;
+  return chrome.storage.local.set(namespaced);
+}
+async function removeAllUserKeys() {
+  const everything = await chrome.storage.local.get(null) || {};
+  const keys = Object.keys(everything).filter((key) => key.startsWith(USER_PREFIX));
+  if (keys.length) await chrome.storage.local.remove(keys);
+}
 function normalizeBase(value) {
   const text = String(value || "").trim();
   if (!text) return DEFAULT_BASE;
@@ -65,8 +144,10 @@ function normalizeBase(value) {
 async function clearAccountState({ keepEmail = false, tellTabs = true } = {}) {
   accountEpoch += 1;
   token = null;
+  userId = "";
   if (!keepEmail) email = "";
   lastSeq = 0;
+  snippetsVersion = "";
   lastFocus = null;
   activeFrame = null;
   lastBody = "";
@@ -76,7 +157,7 @@ async function clearAccountState({ keepEmail = false, tellTabs = true } = {}) {
   const removeLocal = ["token", ...ACCOUNT_LOCAL_KEYS, ...keepEmail ? [] : ["email"]];
   await Promise.all([
     chrome.storage.local.remove(removeLocal),
-    chrome.storage.local.set({ lastSeq: 0 }),
+    removeAllUserKeys(),
     chrome.storage.session.remove(ACCOUNT_SESSION_KEYS)
   ]);
   if (tellTabs) await broadcastSignedOut();
@@ -91,25 +172,35 @@ async function broadcastSignedOut() {
   } catch {
   }
 }
-var ready = Promise.all([
-  chrome.storage.local.get(["token", "baseUrl", "email", "lastSeq", "lastBody"]),
-  chrome.storage.session.get(["lastFocus", "activeFrame"])
-]).then(([stored, session]) => {
+var ready = (async () => {
+  const [stored, session, device] = await Promise.all([
+    chrome.storage.local.get(["token", "baseUrl", "email", "userId"]),
+    chrome.storage.session.get(["lastFocus", "activeFrame"]),
+    ensureDevice(chrome.storage.local)
+  ]);
+  deviceId = device.deviceId;
+  deviceName = device.deviceName;
   token = stored.token || null;
   baseUrl = normalizeBase(stored.baseUrl) || DEFAULT_BASE;
   email = stored.email || "";
-  lastSeq = Number(stored.lastSeq) || 0;
-  lastBody = stored.lastBody || "";
+  userId = token && typeof stored.userId === "string" ? stored.userId : "";
   lastFocus = normalizeFrame(session.lastFocus);
   activeFrame = normalizeFrame(session.activeFrame);
+  void chrome.storage.local.remove(["lastBody", "lastSeq"]);
   if (!token) {
-    lastBody = "";
     lastFocus = null;
     activeFrame = null;
-    void chrome.storage.local.remove(ACCOUNT_LOCAL_KEYS);
+    void removeAllUserKeys();
+    void chrome.storage.local.remove(["userId"]);
     void chrome.storage.session.remove(ACCOUNT_SESSION_KEYS);
+    return;
   }
-});
+  if (userId) {
+    const mine = await chrome.storage.local.get([userKey("lastBody"), userKey("lastSeq")]);
+    lastBody = mine[userKey("lastBody")] || "";
+    lastSeq = Number(mine[userKey("lastSeq")]) || 0;
+  }
+})();
 function persistFrames() {
   return chrome.storage.session.set({ lastFocus, activeFrame });
 }
@@ -157,7 +248,8 @@ async function sync(presence, sender) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${requestToken}`
       },
-      body: JSON.stringify({ lastSeq, status })
+      credentials: "omit",
+      body: JSON.stringify({ lastSeq, status, deviceId, snippetsVersion: snippetsVersion || void 0 })
     });
   } catch {
     return { ok: false, reason: "offline" };
@@ -171,10 +263,23 @@ async function sync(presence, sender) {
   const data = await response.json().catch(() => null);
   if (epoch !== accountEpoch) return { ok: false, reason: "signed-out" };
   if (!data) return { ok: false, reason: "http" };
+  if (typeof data.userId === "string" && data.userId) {
+    if (userId && data.userId !== userId) {
+      await clearAccountState({ keepEmail: false });
+      return { ok: false, reason: "signed-out" };
+    }
+    if (!userId) {
+      userId = data.userId;
+      await chrome.storage.local.set({ userId });
+    }
+  }
+  const unchanged = data.snippetsUnchanged === true && typeof data.snippetsVersion === "string";
   return {
     epoch,
     ok: true,
-    snippets: data.snippets || [],
+    unchanged,
+    snippetsVersion: typeof data.snippetsVersion === "string" ? data.snippetsVersion : "",
+    snippets: unchanged ? null : Array.isArray(data.snippets) ? data.snippets : [],
     settings: data.settings || DEFAULT_SETTINGS,
     command: data.command || null,
     seq: Number(data.seq) || 0
@@ -211,7 +316,7 @@ async function deliver(command, sender, epoch = accountEpoch) {
     activeFrame = target;
     if (typeof command.body === "string") {
       lastBody = command.body;
-      void chrome.storage.local.set({ lastBody });
+      void saveForUser({ lastBody });
     }
     void persistFrames();
   }
@@ -231,8 +336,11 @@ async function deliver(command, sender, epoch = accountEpoch) {
     return { delivered: false, forSender: null };
   }
 }
-function rememberSnippets(next) {
-  if (Array.isArray(next)) snippets = next;
+function rememberSnippets(next, version) {
+  if (Array.isArray(next)) {
+    snippets = next;
+    snippetsVersion = version || "";
+  }
 }
 async function toggleTyping() {
   await ready;
@@ -269,7 +377,7 @@ async function toggleTyping() {
       if (epoch !== accountEpoch) return;
       lastBody = body;
       live.sessionState = "typing";
-      void chrome.storage.local.set({ lastBody });
+      void saveForUser({ lastBody });
     } catch {
       if (epoch === accountEpoch) notice = "Could not reach that field. Refresh the page and click it again.";
     }
@@ -282,42 +390,95 @@ async function toggleTyping() {
     notice = "Could not reach the typing field. Click it and try the shortcut again.";
   }
 }
-var syncing = Promise.resolve();
-function queueSync(presence, sender) {
-  const run = syncing.then(async () => {
-    const data = await sync(presence, sender);
-    let commandForSender = null;
-    const current = () => data.ok && data.epoch === accountEpoch;
-    if (current() && data.seq > lastSeq) {
-      if (data.command) {
-        const result = await deliver(data.command, sender, data.epoch);
-        commandForSender = result.forSender;
-        if (result.delivered && current()) {
-          lastSeq = data.seq;
-          await chrome.storage.local.set({ lastSeq });
-        }
-      } else {
+async function runSync(presence, sender) {
+  const data = await sync(presence, sender);
+  let commandForSender = null;
+  const current = () => data.ok && data.epoch === accountEpoch;
+  if (current() && data.seq > lastSeq) {
+    if (data.command) {
+      const result = await deliver(data.command, sender, data.epoch);
+      commandForSender = result.forSender;
+      if (result.delivered && current()) {
         lastSeq = data.seq;
-        await chrome.storage.local.set({ lastSeq });
+        await saveForUser({ lastSeq });
       }
+    } else {
+      lastSeq = data.seq;
+      await saveForUser({ lastSeq });
     }
-    if (current()) rememberSnippets(data.snippets);
-    else commandForSender = null;
-    if (data.ok && !current()) return { ok: false, reason: "signed-out", command: null };
-    return {
-      ok: data.ok,
-      reason: data.reason,
-      snippets: data.snippets,
-      settings: data.settings,
-      command: commandForSender
-    };
+  }
+  if (current()) rememberSnippets(data.snippets, data.snippetsVersion);
+  else commandForSender = null;
+  if (data.ok && !current()) return { ok: false, reason: "signed-out", sender, command: null };
+  if (!data.ok) return { ok: false, reason: data.reason, sender, command: null };
+  return { ok: true, settings: data.settings, sender, command: commandForSender };
+}
+var running = null;
+var waiting = null;
+function startSync(presence, sender) {
+  lastSyncStart = Date.now();
+  const run = runSync(presence, sender).finally(() => {
+    if (running === run) running = null;
   });
-  syncing = run.then(
-    () => void 0,
-    () => void 0
-  );
+  running = run;
   return run;
 }
+function requestSync(presence, sender) {
+  if (!running) return startSync(presence, sender);
+  if (waiting) {
+    waiting.presence = presence;
+    waiting.sender = sender;
+    return waiting.promise;
+  }
+  const slot = { presence, sender };
+  slot.promise = running.catch(() => void 0).then(() => {
+    waiting = null;
+    return startSync(slot.presence, slot.sender);
+  });
+  waiting = slot;
+  return slot.promise;
+}
+async function queueSync(presence, sender, tabVersion = "") {
+  const result = await requestSync(presence, sender);
+  if (!result.ok) return { ok: false, reason: result.reason, command: null };
+  const mine = sameFrame(senderFrame(result.sender), senderFrame(sender));
+  const tabCurrent = snippetsVersion !== "" && tabVersion === snippetsVersion;
+  return {
+    ok: true,
+    settings: result.settings,
+    command: mine ? result.command : null,
+    snippetsVersion,
+    ...tabCurrent ? {} : { snippets }
+  };
+}
+var HEARTBEAT_MS = 600;
+var HEARTBEAT_FOR_MS = 5 * 60 * 1e3;
+var lastSyncStart = 0;
+var lastActivity = 0;
+var ownChrome = globalThis.chrome;
+function heartbeat() {
+  const now = Date.now();
+  if (globalThis.chrome !== ownChrome) return;
+  if (!token || running || waiting) return;
+  if (now - lastSyncStart < HEARTBEAT_MS) return;
+  if (now - lastActivity > HEARTBEAT_FOR_MS) return;
+  void requestSync(null, null);
+  if (now - lastKeepAlive > 2e4) {
+    lastKeepAlive = now;
+    chrome.runtime.getPlatformInfo?.(() => {
+    });
+  }
+}
+var lastKeepAlive = 0;
+var heartbeatTimer = setInterval(() => void ready.then(heartbeat), 200);
+heartbeatTimer?.unref?.();
+chrome.alarms?.create?.("heartbeat", { periodInMinutes: 0.5 });
+chrome.alarms?.onAlarm?.addListener?.((alarm) => {
+  if (alarm?.name !== "heartbeat") return;
+  void ready.then(() => {
+    if (token && !running) void requestSync(null, null);
+  });
+});
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void handle(message, sender).then(sendResponse);
   return true;
@@ -325,7 +486,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handle(message, sender) {
   await ready;
   if (message?.type === "get-state") {
-    return { email, baseUrl, signedIn: Boolean(token) };
+    return { email, baseUrl, signedIn: Boolean(token), deviceName };
   }
   if (message?.type === "login") {
     const nextBase = normalizeBase(message.baseUrl);
@@ -336,7 +497,9 @@ async function handle(message, sender) {
       const response = await fetch(`${nextBase}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: nextEmail, password: message.password })
+        // No cookies either way: the extension's sign-in must not touch the browser's dashboard session.
+        credentials: "omit",
+        body: JSON.stringify({ email: nextEmail, password: message.password, client: "extension", deviceId, deviceName })
       });
       data = await response.json().catch(() => ({}));
       if (!response.ok || !data.token) {
@@ -350,11 +513,13 @@ async function handle(message, sender) {
     token = data.token;
     baseUrl = nextBase;
     email = data.user?.email || nextEmail;
-    await chrome.storage.local.set({ token, email, baseUrl, lastSeq: 0 });
+    userId = typeof data.user?.id === "string" ? data.user.id : "";
+    await chrome.storage.local.set({ token, email, baseUrl, ...userId ? { userId } : {} });
     if (previous) {
       void fetch(`${previous.base}/api/auth/logout`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${previous.token}` }
+        headers: { Authorization: `Bearer ${previous.token}` },
+        credentials: "omit"
       }).catch(() => {
       });
     }
@@ -367,7 +532,8 @@ async function handle(message, sender) {
     if (current) {
       await fetch(`${base}/api/auth/logout`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${current}` }
+        headers: { Authorization: `Bearer ${current}` },
+        credentials: "omit"
       }).catch(() => {
       });
     }
@@ -375,6 +541,7 @@ async function handle(message, sender) {
   }
   if (message?.type === "focus") {
     if (sender.tab?.id == null) return { ok: false };
+    lastActivity = Date.now();
     lastFocus = normalizeFrame({ tabId: sender.tab.id, frameId: sender.frameId });
     lastFocus.fieldKind = message.fieldKind || "field";
     lastFocus.host = message.host || "";
@@ -382,7 +549,8 @@ async function handle(message, sender) {
     return { ok: true };
   }
   if (message?.type === "tick") {
-    return queueSync(message.presence, sender);
+    lastActivity = Date.now();
+    return queueSync(message.presence, sender, typeof message.snippetsVersion === "string" ? message.snippetsVersion : "");
   }
   return { ok: false };
 }
