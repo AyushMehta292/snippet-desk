@@ -47,6 +47,20 @@ export function parseSnippet(input: unknown) {
   return { value: { name, shortcut, body } };
 }
 
+export const MAX_TYPING_BODY = 200_000;
+
+// Text sent straight to the extension to type (for example unsaved edits). Same rules as a saved snippet
+// body: line endings are normalised, 1 to 200,000 characters, and no NUL characters or broken unicode.
+export function parseTypingBody(input: unknown): { value: string } | { error: string } {
+  if (typeof input !== "string") return { error: "Text to type must be a string." };
+  if (hasUnsafeText(input)) return { error: "Text to type can't contain null characters or broken unicode." };
+  const body = normalizeSnippetBody(input);
+  if (body.length < 1 || body.length > MAX_TYPING_BODY) {
+    return { error: "Text to type is required and must stay under 200,000 characters." };
+  }
+  return { value: body };
+}
+
 export function numberIn(value: unknown, min: number, max: number) {
   if (value === null || value === undefined || typeof value === "boolean") return null;
   if (typeof value === "string" && value.trim() === "") return null;

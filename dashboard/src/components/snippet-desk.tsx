@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { errorText, readResponseJson } from "@/lib/read-response";
+import { LiveButtons, LiveReadout, useLiveControl } from "./live-control";
 
 type Snippet = {
   id: string;
@@ -27,6 +28,8 @@ export function SnippetDesk() {
   const [loading, setLoading] = useState(true);
   const [working, setWorking] = useState(false);
   const caretRef = useRef<number | null>(null);
+  const live = useLiveControl();
+  const [typeEdits, setTypeEdits] = useState(true);
 
   useEffect(() => {
     let cancel = false;
@@ -69,6 +72,17 @@ export function SnippetDesk() {
     setWarning("");
     setError("");
     setSaved("");
+  }
+
+  const savedCopy = snippets.find((item) => item.id === draft.id);
+  const dirty = Boolean(savedCopy) && savedCopy?.body !== draft.body;
+  const typingEdits = !draft.id || (dirty && typeEdits);
+
+  function startTyping() {
+    void live.send("start", {
+      snippetId: draft.id || undefined,
+      body: typingEdits ? draft.body : undefined,
+    });
   }
 
   function onBodyKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -179,6 +193,7 @@ export function SnippetDesk() {
             </button>
           ))}
         </div>
+        <div className="desk-side">
         <form
           className="panel editor"
           onSubmit={(event) => {
@@ -227,6 +242,34 @@ export function SnippetDesk() {
             <button className="danger" type="button" disabled={working} onClick={() => void remove()}>Delete</button>
           </div>
         </form>
+        <section className="panel editor live-panel" aria-label="Live control">
+          <h2>Live control</h2>
+          <LiveReadout live={live} compact />
+          <p className="lede">
+            {draft.id || draft.body ? (
+              <>
+                Start types{" "}
+                <strong>{draft.name || "this snippet"}</strong>
+                {typingEdits ? " with your current edits" : " as saved"} ({draft.body.length.toLocaleString()} characters) into the last
+                field you clicked in another tab. Fields on this page are ignored, except the test pad below.
+              </>
+            ) : (
+              "Pick a snippet or write some text to type it into another tab."
+            )}
+          </p>
+          {dirty ? (
+            <label className="check">
+              <input type="checkbox" checked={typeEdits} onChange={(event) => setTypeEdits(event.target.checked)} /> Type my unsaved edits (not saved yet)
+            </label>
+          ) : null}
+          {live.error ? <p className="error" role="alert">{live.error}</p> : null}
+          <LiveButtons live={live} canStart={Boolean(draft.id || draft.body)} onStart={startTyping} />
+          <label className="field">
+            <span>Test pad</span>
+            <textarea id="snippet-test-pad" className="test-pad compact" data-desk-pad="" spellCheck={false} defaultValue="" placeholder="Click here, then press Start to try it without leaving this page." />
+          </label>
+        </section>
+        </div>
       </div>
     </>
   );
