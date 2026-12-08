@@ -33,7 +33,7 @@ var DEFAULT_SETTINGS = {
 };
 
 // extension/src/background.js
-var DEFAULT_BASE = "http://localhost:3000";
+var DEFAULT_BASE = "https://snippet-desk.vercel.app";
 var token = null;
 var baseUrl = DEFAULT_BASE;
 var email = "";
@@ -43,23 +43,72 @@ var activeFrame = null;
 var lastBody = "";
 var snippets = [];
 var notice = "";
-var live = {
-  sessionState: "idle",
-  detail: "",
-  progressIndex: 0,
-  progressTotal: 0
-};
+var live = idleLive();
+var accountEpoch = 0;
+function idleLive() {
+  return { sessionState: "idle", detail: "", progressIndex: 0, progressTotal: 0 };
+}
+var ACCOUNT_LOCAL_KEYS = ["lastBody"];
+var ACCOUNT_SESSION_KEYS = ["lastFocus", "activeFrame"];
+function normalizeBase(value) {
+  const text = String(value || "").trim();
+  if (!text) return DEFAULT_BASE;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  return `${url.origin}${url.pathname}`.replace(/\/+$/, "");
+}
+async function clearAccountState({ keepEmail = false, tellTabs = true } = {}) {
+  accountEpoch += 1;
+  token = null;
+  if (!keepEmail) email = "";
+  lastSeq = 0;
+  lastFocus = null;
+  activeFrame = null;
+  lastBody = "";
+  snippets = [];
+  notice = "";
+  live = idleLive();
+  const removeLocal = ["token", ...ACCOUNT_LOCAL_KEYS, ...keepEmail ? [] : ["email"]];
+  await Promise.all([
+    chrome.storage.local.remove(removeLocal),
+    chrome.storage.local.set({ lastSeq: 0 }),
+    chrome.storage.session.remove(ACCOUNT_SESSION_KEYS)
+  ]);
+  if (tellTabs) await broadcastSignedOut();
+}
+async function broadcastSignedOut() {
+  try {
+    const tabs = await chrome.tabs.query?.({}) || [];
+    await Promise.all(
+      tabs.map((tab) => chrome.tabs.sendMessage(tab.id, { type: "signed-out" }).catch(() => {
+      }))
+    );
+  } catch {
+  }
+}
 var ready = Promise.all([
   chrome.storage.local.get(["token", "baseUrl", "email", "lastSeq", "lastBody"]),
   chrome.storage.session.get(["lastFocus", "activeFrame"])
 ]).then(([stored, session]) => {
   token = stored.token || null;
-  baseUrl = (stored.baseUrl || DEFAULT_BASE).replace(/\/$/, "");
+  baseUrl = normalizeBase(stored.baseUrl) || DEFAULT_BASE;
   email = stored.email || "";
   lastSeq = Number(stored.lastSeq) || 0;
   lastBody = stored.lastBody || "";
   lastFocus = normalizeFrame(session.lastFocus);
   activeFrame = normalizeFrame(session.activeFrame);
+  if (!token) {
+    lastBody = "";
+    lastFocus = null;
+    activeFrame = null;
+    void chrome.storage.local.remove(ACCOUNT_LOCAL_KEYS);
+    void chrome.storage.session.remove(ACCOUNT_SESSION_KEYS);
+  }
 });
 function persistFrames() {
   return chrome.storage.session.set({ lastFocus, activeFrame });
@@ -73,6 +122,8 @@ function senderFrame(sender) {
 }
 async function sync(presence, sender) {
   if (!token) return { ok: false, reason: "signed-out" };
+  const epoch = accountEpoch;
+  const requestToken = token;
   const frame = senderFrame(sender);
   const presenceState = presence?.sessionState || "idle";
   if (!activeFrame && (presenceState === "typing" || presenceState === "paused") && frame) {
@@ -104,21 +155,24 @@ async function sync(presence, sender) {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`
+        Authorization: `Bearer ${requestToken}`
       },
       body: JSON.stringify({ lastSeq, status })
     });
   } catch {
     return { ok: false, reason: "offline" };
   }
+  if (epoch !== accountEpoch) return { ok: false, reason: "signed-out" };
   if (response.status === 401) {
-    token = null;
-    await chrome.storage.local.remove("token");
+    await clearAccountState({ keepEmail: true });
     return { ok: false, reason: "signed-out" };
   }
   if (!response.ok) return { ok: false, reason: "http" };
-  const data = await response.json();
+  const data = await response.json().catch(() => null);
+  if (epoch !== accountEpoch) return { ok: false, reason: "signed-out" };
+  if (!data) return { ok: false, reason: "http" };
   return {
+    epoch,
     ok: true,
     snippets: data.snippets || [],
     settings: data.settings || DEFAULT_SETTINGS,
@@ -138,14 +192,17 @@ async function focusTab(tabId) {
     return false;
   }
 }
-async function deliver(command, sender) {
+async function deliver(command, sender, epoch = accountEpoch) {
+  const stale = { delivered: false, forSender: null };
   const target = commandTarget(command.action, lastFocus, activeFrame);
   if (!target) {
     notice = "Click the field you want to type into, then press Start again.";
     return { delivered: false, forSender: null };
   }
   if (command.action === "start") {
-    if (!await focusTab(target.tabId)) {
+    const focused = await focusTab(target.tabId);
+    if (epoch !== accountEpoch) return stale;
+    if (!focused) {
       notice = "The field's tab is gone. Click the field again, then press Start.";
       activeFrame = null;
       void persistFrames();
@@ -165,6 +222,7 @@ async function deliver(command, sender) {
     await chrome.tabs.sendMessage(target.tabId, { type: "command", command }, { frameId: target.frameId });
     return { delivered: true, forSender: null };
   } catch {
+    if (epoch !== accountEpoch) return stale;
     notice = "Could not reach that field. Refresh the page, click the field, and start again.";
     if (command.action === "start") {
       activeFrame = null;
@@ -173,11 +231,16 @@ async function deliver(command, sender) {
     return { delivered: false, forSender: null };
   }
 }
-async function rememberSnippets(next) {
-  if (Array.isArray(next) && next.length > 0) snippets = next;
+function rememberSnippets(next) {
+  if (Array.isArray(next)) snippets = next;
 }
 async function toggleTyping() {
   await ready;
+  if (!token) {
+    notice = "Sign in to Snippet Desk first, then press the shortcut again.";
+    return;
+  }
+  const epoch = accountEpoch;
   const frame = activeFrame || lastFocus;
   if (!frame) {
     notice = "Click a text field first, then press the shortcut again.";
@@ -189,6 +252,7 @@ async function toggleTyping() {
     if (reply?.mode) mode = reply.mode;
   } catch {
   }
+  if (epoch !== accountEpoch) return;
   const action = toggleAction(mode);
   if (action === "start") {
     const body = lastBody || snippets[0]?.body;
@@ -198,14 +262,16 @@ async function toggleTyping() {
     }
     activeFrame = frame;
     void persistFrames();
-    if (!await focusTab(frame.tabId)) return;
+    const focused = await focusTab(frame.tabId);
+    if (epoch !== accountEpoch || !focused) return;
     try {
       await chrome.tabs.sendMessage(frame.tabId, { type: "command", command: { action: "start", body } }, { frameId: frame.frameId });
+      if (epoch !== accountEpoch) return;
       lastBody = body;
       live.sessionState = "typing";
       void chrome.storage.local.set({ lastBody });
     } catch {
-      notice = "Could not reach that field. Refresh the page and click it again.";
+      if (epoch === accountEpoch) notice = "Could not reach that field. Refresh the page and click it again.";
     }
     return;
   }
@@ -221,11 +287,12 @@ function queueSync(presence, sender) {
   const run = syncing.then(async () => {
     const data = await sync(presence, sender);
     let commandForSender = null;
-    if (data.ok && data.seq > lastSeq) {
+    const current = () => data.ok && data.epoch === accountEpoch;
+    if (current() && data.seq > lastSeq) {
       if (data.command) {
-        const result = await deliver(data.command, sender);
+        const result = await deliver(data.command, sender, data.epoch);
         commandForSender = result.forSender;
-        if (result.delivered) {
+        if (result.delivered && current()) {
           lastSeq = data.seq;
           await chrome.storage.local.set({ lastSeq });
         }
@@ -234,7 +301,9 @@ function queueSync(presence, sender) {
         await chrome.storage.local.set({ lastSeq });
       }
     }
-    if (data.ok) void rememberSnippets(data.snippets);
+    if (current()) rememberSnippets(data.snippets);
+    else commandForSender = null;
+    if (data.ok && !current()) return { ok: false, reason: "signed-out", command: null };
     return {
       ok: data.ok,
       reason: data.reason,
@@ -259,41 +328,44 @@ async function handle(message, sender) {
     return { email, baseUrl, signedIn: Boolean(token) };
   }
   if (message?.type === "login") {
-    baseUrl = String(message.baseUrl || DEFAULT_BASE).replace(/\/$/, "");
-    email = String(message.email || "").trim().toLowerCase();
-    await chrome.storage.local.set({ baseUrl, email });
+    const nextBase = normalizeBase(message.baseUrl);
+    if (!nextBase) return { ok: false, error: "Enter a full dashboard address starting with https:// or http://." };
+    const nextEmail = String(message.email || "").trim().toLowerCase();
+    let data;
     try {
-      const response = await fetch(api("/api/auth/login"), {
+      const response = await fetch(`${nextBase}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password: message.password })
+        body: JSON.stringify({ email: nextEmail, password: message.password })
       });
-      const data = await response.json().catch(() => ({}));
+      data = await response.json().catch(() => ({}));
       if (!response.ok || !data.token) {
         return { ok: false, error: data.error || "Could not sign in." };
       }
-      token = data.token;
-      email = data.user?.email || email;
-      lastSeq = 0;
-      activeFrame = null;
-      notice = "";
-      await chrome.storage.local.set({ token, email, baseUrl, lastSeq: 0 });
-      return { ok: true, email };
     } catch {
       return { ok: false, error: "The dashboard is not reachable at that address." };
     }
+    const previous = token ? { token, base: baseUrl } : null;
+    await clearAccountState({ tellTabs: true });
+    token = data.token;
+    baseUrl = nextBase;
+    email = data.user?.email || nextEmail;
+    await chrome.storage.local.set({ token, email, baseUrl, lastSeq: 0 });
+    if (previous) {
+      void fetch(`${previous.base}/api/auth/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${previous.token}` }
+      }).catch(() => {
+      });
+    }
+    return { ok: true, email };
   }
   if (message?.type === "logout") {
     const current = token;
-    token = null;
-    email = "";
-    lastSeq = 0;
-    activeFrame = null;
-    notice = "";
-    await chrome.storage.local.remove(["token", "email"]);
-    await chrome.storage.local.set({ lastSeq: 0 });
+    const base = baseUrl;
+    await clearAccountState();
     if (current) {
-      await fetch(api("/api/auth/logout"), {
+      await fetch(`${base}/api/auth/logout`, {
         method: "POST",
         headers: { Authorization: `Bearer ${current}` }
       }).catch(() => {

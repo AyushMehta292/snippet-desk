@@ -1,4 +1,5 @@
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
+import { withJsonErrors } from "@/lib/api";
 import { sql } from "@/lib/db";
 import { getSettings, readJson } from "@/lib/snippets";
 import { parseSettings } from "@/lib/validators";
@@ -6,13 +7,13 @@ import { parseSettings } from "@/lib/validators";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request) {
+export const GET = withJsonErrors(async (request: Request) => {
   const user = await getUserFromRequest(request);
   if (!user) return Response.json({ error: "Sign in required." }, { status: 401 });
   return Response.json({ settings: await getSettings(user.id) });
-}
+});
 
-export async function PUT(request: Request) {
+export const PUT = withJsonErrors(async (request: Request) => {
   const blocked = guardOrigin(request);
   if (blocked) return blocked;
   const user = await getUserFromRequest(request);
@@ -42,4 +43,4 @@ export async function PUT(request: Request) {
       expand_trigger = excluded.expand_trigger
   `;
   return Response.json({ settings: await getSettings(user.id) });
-}
+});

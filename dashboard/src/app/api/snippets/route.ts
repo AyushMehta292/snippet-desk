@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
+import { withJsonErrors } from "@/lib/api";
 import { isUniqueConstraint, sql, type SnippetRow } from "@/lib/db";
 import { listSnippets, readJson, toPublicSnippet } from "@/lib/snippets";
 import { parseSnippet, prefixWarning } from "@/lib/validators";
@@ -7,13 +8,13 @@ import { parseSnippet, prefixWarning } from "@/lib/validators";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request) {
+export const GET = withJsonErrors(async (request: Request) => {
   const user = await getUserFromRequest(request);
   if (!user) return Response.json({ error: "Sign in required." }, { status: 401 });
   return Response.json({ snippets: await listSnippets(user.id) });
-}
+});
 
-export async function POST(request: Request) {
+export const POST = withJsonErrors(async (request: Request) => {
   const blocked = guardOrigin(request);
   if (blocked) return blocked;
   const user = await getUserFromRequest(request);
@@ -49,4 +50,4 @@ export async function POST(request: Request) {
     snippet: toPublicSnippet(row),
     warning: prefixWarning(parsed.value.shortcut, taken.map((item) => item.shortcut)),
   });
-}
+});

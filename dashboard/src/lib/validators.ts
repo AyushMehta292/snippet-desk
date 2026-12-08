@@ -20,12 +20,23 @@ export function normalizeSnippetBody(body: string) {
   return body.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
+// Postgres text cannot hold NUL, and a lone surrogate is not valid UTF-8 text.
+const NUL = /\u0000/;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+export function hasUnsafeText(value: string) {
+  return NUL.test(value) || LONE_SURROGATE.test(value);
+}
+
 export function parseSnippet(input: unknown) {
   if (!input || typeof input !== "object") return { error: "Missing snippet." as const };
   const record = input as Record<string, unknown>;
   const name = typeof record.name === "string" ? record.name.trim() : "";
   const shortcut = typeof record.shortcut === "string" ? record.shortcut : "";
   const body = typeof record.body === "string" ? normalizeSnippetBody(record.body) : "";
+  if (hasUnsafeText(name) || hasUnsafeText(shortcut) || hasUnsafeText(body)) {
+    return { error: "Snippet text can't contain null characters or broken unicode." as const };
+  }
   if (name.length < 1 || name.length > 80) return { error: "Give the snippet a name up to 80 characters." as const };
   if (!/^\S{2,40}$/.test(shortcut)) {
     return { error: "Shortcut must be 2–40 characters with no spaces." as const };
@@ -36,7 +47,9 @@ export function parseSnippet(input: unknown) {
   return { value: { name, shortcut, body } };
 }
 
-function numberIn(value: unknown, min: number, max: number) {
+export function numberIn(value: unknown, min: number, max: number) {
+  if (value === null || value === undefined || typeof value === "boolean") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
   const parsed = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(parsed)) return null;
   if (parsed < min || parsed > max) return null;
@@ -99,4 +112,21 @@ export function prefixWarning(shortcut: string, others: string[]) {
     }
   }
   return null;
+}
+
+// Clamp a loosely-typed integer into [min, max]; anything unusable becomes `fallback`.
+export function clampInt(value: unknown, min: number, max: number, fallback = min) {
+  if (value === null || value === undefined || typeof value === "boolean") return fallback;
+  const parsed = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
+}
+
+// For free-form status text we keep the request instead of rejecting it: drop NULs and broken surrogates.
+export function cleanText(value: unknown, max: number, fallback = "") {
+  if (typeof value !== "string") return fallback;
+  return value
+    .replace(/\u0000/g, "")
+    .replace(new RegExp(LONE_SURROGATE.source, "g"), "")
+    .slice(0, max);
 }

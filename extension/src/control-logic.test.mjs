@@ -29,3 +29,13 @@ test("the hotkey starts, pauses, and resumes", () => {
   assert.equal(toggleAction("paused"), "resume");
   assert.equal(toggleAction("stopping"), "start");
 });
+
+import { isSignedOutReply } from "./control-logic.js";
+
+test("only an explicit signed-out reply makes a page forget its snippets", () => {
+  assert.equal(isSignedOutReply({ ok: false, reason: "signed-out" }), true);
+  assert.equal(isSignedOutReply({ ok: false, reason: "offline" }), false);
+  assert.equal(isSignedOutReply({ ok: false, reason: "http" }), false);
+  assert.equal(isSignedOutReply({ ok: true, snippets: [] }), false);
+  assert.equal(isSignedOutReply(undefined), false);
+});

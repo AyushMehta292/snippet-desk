@@ -47,7 +47,7 @@ export function AuthForm({ mode }: { mode: "login" | "register" }) {
     <div className="auth-wrap">
       <div className="panel auth-card">
         <h1>{register ? "Create your desk" : "Welcome back"}</h1>
-        <p className="lede">{register ? "Snippets stay on this machine." : "Sign in to edit snippets and control typing."}</p>
+        <p className="lede">{register ? "Your snippets are saved to your account in the cloud, so any device you sign in on can use them." : "Sign in to edit snippets and control typing."}</p>
         <form onSubmit={(event) => void submit(event)}>
           <label className="field">
             <span>Email</span>
