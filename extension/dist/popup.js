@@ -9,6 +9,10 @@ const error = document.querySelector("#error");
 const logout = document.querySelector("#logout");
 const submit = document.querySelector("#submit");
 
+// Chrome maps Alt to Option on a Mac, so the same binding reads "Option+S" there.
+const isMac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform || navigator.platform || "");
+document.querySelector("#shortcut").textContent = `${isMac ? "Option" : "Alt"}+S starts or pauses typing.`;
+
 function showSignedIn(email, base) {
   status.textContent = email ? `Signed in as ${email}` : "Signed in";
   connected.textContent = base ? `Connected to ${base}` : "";

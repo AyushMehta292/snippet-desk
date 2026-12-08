@@ -96,21 +96,73 @@
     const col = clamp(Math.round((cursorRect.left - origin) / width), 0, text.length);
     return { line: text, col };
   }
+  var INLINE_DISPLAYS = /* @__PURE__ */ new Set(["inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents", "ruby", "ruby-text"]);
+  function isBlock(element) {
+    const display = element.ownerDocument.defaultView?.getComputedStyle?.(element)?.display;
+    if (display) return !INLINE_DISPLAYS.has(display);
+    return /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DIV|DL|DT|FIELDSET|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TR|UL)$/.test(element.tagName);
+  }
+  function serializeWithCaret(root, caretNode, caretOffset) {
+    let text = "";
+    let caret = -1;
+    let pendingBreak = false;
+    const flush = () => {
+      if (pendingBreak && text.length > 0 && !text.endsWith("\n")) text += "\n";
+      pendingBreak = false;
+    };
+    const mark = (node, offset) => {
+      if (caret !== -1 || node !== caretNode || offset !== caretOffset) return;
+      if (offset < node.childNodes.length) flush();
+      caret = text.length;
+    };
+    const walk = (node) => {
+      if (node.nodeType === 3) {
+        const value = (node.data || "").replace(/\u00a0/g, " ");
+        if (value) flush();
+        if (caretNode === node && caret === -1) caret = text.length + Math.min(caretOffset, value.length);
+        text += value;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const element = node;
+      const display = element.ownerDocument.defaultView?.getComputedStyle?.(element)?.display;
+      if (display === "none") return;
+      if (element.tagName === "BR") {
+        flush();
+        text += "\n";
+        return;
+      }
+      const block = element !== root && isBlock(element);
+      if (block) {
+        flush();
+        if (text.length > 0 && !text.endsWith("\n")) text += "\n";
+      }
+      const bodyStart = text.length;
+      const children = element.childNodes;
+      for (let index = 0; index < children.length; index += 1) {
+        mark(element, index);
+        walk(children[index]);
+      }
+      mark(element, children.length);
+      if (block) {
+        if (text.length === bodyStart) text += "\n";
+        pendingBreak = true;
+      }
+    };
+    walk(root);
+    return { text, caret };
+  }
   function snapshotContentEditable(root) {
     const selection = root.ownerDocument.getSelection();
     if (!selection || selection.rangeCount === 0) return null;
     if (!root.contains(selection.anchorNode)) return null;
     const range = selection.getRangeAt(0);
-    const before = range.cloneRange();
-    before.selectNodeContents(root);
-    before.setEnd(range.endContainer, range.endOffset);
-    const beforeText = before.toString().replace(/\u00a0/g, " ");
-    const all = (root.innerText || "").replace(/\u00a0/g, " ");
-    const beforeLines = beforeText.split("\n");
-    const allLines = all.split("\n");
-    const line = allLines[beforeLines.length - 1] ?? "";
-    const col = clamp(beforeLines[beforeLines.length - 1]?.length ?? 0, 0, line.length);
-    return { line, col };
+    const { text, caret } = serializeWithCaret(root, range.endContainer, range.endOffset);
+    const offset = caret === -1 ? text.length : caret;
+    const start = offset === 0 ? 0 : text.lastIndexOf("\n", offset - 1) + 1;
+    const nextBreak = text.indexOf("\n", offset);
+    const line = text.slice(start, nextBreak === -1 ? text.length : nextBreak);
+    return { line, col: clamp(offset - start, 0, line.length) };
   }
   function editableFrom(node) {
     const element = node instanceof Element ? node : node?.parentElement;
@@ -635,6 +687,8 @@
   var bridgeBroken = false;
   var actSeq = 0;
   var runToken = 0;
+  var seenCommands = [];
+  var SEEN_LIMIT = 50;
   var chain = Promise.resolve();
   var signOutCount = 0;
   var presence = {
@@ -895,8 +949,16 @@
       }
     }
   }
+  function alreadySeen(command) {
+    if (typeof command.id !== "string" || command.id === "") return false;
+    if (seenCommands.includes(command.id)) return true;
+    seenCommands.push(command.id);
+    if (seenCommands.length > SEEN_LIMIT) seenCommands.shift();
+    return false;
+  }
   function applyCommand(command) {
     if (!command) return;
+    if (alreadySeen(command)) return;
     if (command.action === "pause") {
       session.pause();
       if (session.mode === "paused") report("paused", "Paused");

@@ -528,3 +528,70 @@ test("every extension request goes out without cookies (login, sync, logout)", a
   assert.ok(auth.length >= 3);
   assert.deepEqual([...new Set(auth.map((f) => f.init.credentials))], ["omit"]);
 });
+
+// A server like the real one: the command stays in the sync answer until the extension's lastSeq reaches it.
+function commandServer(base, queue, { replayAfterAck = false } = {}) {
+  return async (url, init) => {
+    const r = await base(url, init);
+    if (new URL(url).pathname !== "/api/agent/sync" || r.status !== 200 || !init.headers?.Authorization) return r;
+    const command = queue[0];
+    if (!command) return r;
+    const lastSeq = JSON.parse(init.body).lastSeq;
+    const show = replayAfterAck || lastSeq < command.seq;
+    return {
+      status: 200,
+      body: { ...r.body, seq: command.seq, command: show ? command : null },
+    };
+  };
+}
+
+test("one command is typed once: ticks from several frames and the heartbeat never deliver the same start twice", async () => {
+  const queue = [];
+  const t = await setup({ server: commandServer(dashboard(), queue, { replayAfterAck: true }) });
+  await signInAs(t, "alice@x.com"); // focus is tab 7 frame 0
+  t.tabMessages.length = 0;
+  queue.push({ id: "dev:1:1000", seq: 1, action: "start", body: "class Solution {\nprivate:\n  int n;\n};" });
+  // Every frame of every tab ticks while the server keeps offering the same command (even after it was acked).
+  const ticks = [];
+  for (let round = 0; round < 6; round += 1) {
+    for (const [tab, frame] of [[7, 0], [7, 1], [8, 0], [9, 0]]) {
+      ticks.push(t.send({ type: "tick", presence: { sessionState: "idle" } }, { tab: { id: tab }, frameId: frame }));
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  const replies = await Promise.all(ticks);
+  await new Promise((r) => setTimeout(r, 900)); // let the heartbeat sync a few times as well
+  const inline = replies.filter((r) => r.command?.action === "start");
+  const sent = startMessages(t);
+  assert.equal(inline.length + sent.length, 1, `delivered ${inline.length} inline and ${sent.length} by message`);
+  // ...and to exactly one frame, the one the user last focused.
+  if (sent.length) assert.deepEqual([sent[0].tabId, sent[0].frameId ?? 0], [7, 0]);
+});
+
+test("each delivered command carries its id so the page can recognise a repeat", async () => {
+  const queue = [];
+  const t = await setup({ server: commandServer(dashboard(), queue) });
+  await signInAs(t, "alice@x.com");
+  queue.push({ id: "dev:3:555", seq: 3, action: "start", body: "x" });
+  const started = Date.now();
+  while (Date.now() - started < 1500 && !startMessages(t).length) await new Promise((r) => setTimeout(r, 25));
+  const delivered = startMessages(t)[0]?.message.command;
+  assert.equal(delivered?.id, "dev:3:555");
+  assert.equal(delivered?.seq, 3);
+});
+
+test("a command addressed to another device is not typed here", async () => {
+  const queue = [];
+  const t = await setup({ server: commandServer(dashboard(), queue) });
+  await signInAs(t, "alice@x.com");
+  t.tabMessages.length = 0;
+  // The fake server answers as device "dev"; this command says it was made for another one.
+  queue.push({ id: "other:1:1", seq: 1, deviceId: "some-other-device", action: "start", body: "NOT FOR THIS DEVICE" });
+  const replies = [];
+  for (let i = 0; i < 4; i += 1) {
+    replies.push(await t.send({ type: "tick", presence: { sessionState: "idle" } }));
+    await new Promise((res) => setTimeout(res, 150));
+  }
+  assert.equal(replies.filter((r) => r.command).length, 0);
+  assert.equal(startMessages(t).length, 0);
+});

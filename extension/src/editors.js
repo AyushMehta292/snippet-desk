@@ -89,21 +89,85 @@ function snapshotMonacoDom(root) {
   return { line: text, col };
 }
 
+// Elements that start and end a line, the way `innerText` treats them.
+const INLINE_DISPLAYS = new Set(["inline", "inline-block", "inline-flex", "inline-grid", "inline-table", "contents", "ruby", "ruby-text"]);
+
+function isBlock(element) {
+  const display = element.ownerDocument.defaultView?.getComputedStyle?.(element)?.display;
+  if (display) return !INLINE_DISPLAYS.has(display);
+  return /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|DD|DIV|DL|DT|FIELDSET|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TR|UL)$/.test(element.tagName);
+}
+
+// The editor's text with one "\n" per visible line break, plus the offset of the caret in that text.
+//
+// `Range.toString()` has no line breaks between blocks, so for editors that put each line in its own
+// <div> or <p> (the browser does this for every line after the first) it returned the whole text as one
+// line and the caret pinned to the end of line 1. The typer then thought each typed character had not
+// arrived and typed it a second time, which is the "pprriivvaattee::" output.
+function serializeWithCaret(root, caretNode, caretOffset) {
+  let text = "";
+  let caret = -1;
+  let pendingBreak = false;
+  const flush = () => {
+    if (pendingBreak && text.length > 0 && !text.endsWith("\n")) text += "\n";
+    pendingBreak = false;
+  };
+  const mark = (node, offset) => {
+    if (caret !== -1 || node !== caretNode || offset !== caretOffset) return;
+    // A caret before the next child sits on that child's line, not at the end of the previous block.
+    if (offset < node.childNodes.length) flush();
+    caret = text.length;
+  };
+  const walk = (node) => {
+    if (node.nodeType === 3) {
+      const value = (node.data || "").replace(/\u00a0/g, " ");
+      if (value) flush();
+      if (caretNode === node && caret === -1) caret = text.length + Math.min(caretOffset, value.length);
+      text += value;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const element = node;
+    const display = element.ownerDocument.defaultView?.getComputedStyle?.(element)?.display;
+    if (display === "none") return;
+    if (element.tagName === "BR") {
+      flush();
+      text += "\n";
+      return;
+    }
+    const block = element !== root && isBlock(element);
+    if (block) {
+      flush();
+      if (text.length > 0 && !text.endsWith("\n")) text += "\n";
+    }
+    const bodyStart = text.length;
+    const children = element.childNodes;
+    for (let index = 0; index < children.length; index += 1) {
+      mark(element, index);
+      walk(children[index]);
+    }
+    mark(element, children.length);
+    if (block) {
+      // A block with nothing in it is still an empty line.
+      if (text.length === bodyStart) text += "\n";
+      pendingBreak = true;
+    }
+  };
+  walk(root);
+  return { text, caret };
+}
+
 function snapshotContentEditable(root) {
   const selection = root.ownerDocument.getSelection();
   if (!selection || selection.rangeCount === 0) return null;
   if (!root.contains(selection.anchorNode)) return null;
   const range = selection.getRangeAt(0);
-  const before = range.cloneRange();
-  before.selectNodeContents(root);
-  before.setEnd(range.endContainer, range.endOffset);
-  const beforeText = before.toString().replace(/\u00a0/g, " ");
-  const all = (root.innerText || "").replace(/\u00a0/g, " ");
-  const beforeLines = beforeText.split("\n");
-  const allLines = all.split("\n");
-  const line = allLines[beforeLines.length - 1] ?? "";
-  const col = clamp(beforeLines[beforeLines.length - 1]?.length ?? 0, 0, line.length);
-  return { line, col };
+  const { text, caret } = serializeWithCaret(root, range.endContainer, range.endOffset);
+  const offset = caret === -1 ? text.length : caret;
+  const start = offset === 0 ? 0 : text.lastIndexOf("\n", offset - 1) + 1;
+  const nextBreak = text.indexOf("\n", offset);
+  const line = text.slice(start, nextBreak === -1 ? text.length : nextBreak);
+  return { line, col: clamp(offset - start, 0, line.length) };
 }
 
 export function editableFrom(node) {

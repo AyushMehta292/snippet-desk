@@ -1,8 +1,19 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { readResponseJson } from "@/lib/read-response";
 import { DevicePicker, LiveButtons, LiveReadout, NoDeviceBanner, useLiveControl } from "./live-control";
+
+// "Option" on a Mac, "Alt" elsewhere. The server renders "Alt", then a Mac corrects it after hydration.
+const subscribeNever = () => () => {};
+function useShortcutKeyName() {
+  const mac = useSyncExternalStore(
+    subscribeNever,
+    () => /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent || ""),
+    () => false,
+  );
+  return mac ? "Option" : "Alt";
+}
 
 type Snippet = { id: string; name: string; shortcut: string; body: string };
 
@@ -11,6 +22,7 @@ export function ControlDesk() {
   const [snippetId, setSnippetId] = useState("");
   const [loadError, setLoadError] = useState("");
   const live = useLiveControl();
+  const keyName = useShortcutKeyName();
 
   useEffect(() => {
     let cancel = false;
@@ -39,7 +51,7 @@ export function ControlDesk() {
       <div className="stage-head">
         <div>
           <h1>Live control</h1>
-          <p>Start, pause, or end typing in the last field you clicked. Ctrl+Shift+Space does the same from the page. On a Mac, use Command+Shift+Space.</p>
+          <p>Start, pause, or end typing in the last field you clicked. {keyName}+S does the same from the page.</p>
         </div>
       </div>
       <div className="control-grid">

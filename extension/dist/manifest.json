@@ -16,8 +16,10 @@
   "commands": {
     "toggle-typing": {
       "suggested_key": {
-        "default": "Ctrl+Shift+Space",
-        "mac": "Command+Shift+Space"
+        "default": "Alt+S",
+        "windows": "Alt+S",
+        "linux": "Alt+S",
+        "mac": "Alt+S"
       },
       "description": "Start or pause typing"
     }

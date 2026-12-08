@@ -76,7 +76,8 @@ export const POST = withJsonErrors(async (request: Request) => {
     seq,
     command:
       command && fresh && lastSeq < seq
-        ? { action: command.action, snippetId: command.snippet_id, body: command.body }
+        ? // `id` is unique per command, even when the sequence restarts after a device is revoked and added again.
+          { id: `${deviceId}:${seq}:${Number(command.created_at)}`, seq, deviceId: command.device_id, action: command.action, snippetId: command.snippet_id, body: command.body }
         : null,
     // Bodies are only sent when they changed since the version the extension already has.
     ...(unchanged ? { snippetsUnchanged: true } : { snippets: await listSnippets(user.id) }),
