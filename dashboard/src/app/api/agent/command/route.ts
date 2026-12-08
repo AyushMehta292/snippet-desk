@@ -1,7 +1,7 @@
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
-import { isExtensionOnline } from "@/lib/agent-status";
 import { withJsonErrors } from "@/lib/api";
-import { sql, type CommandRow, type SnippetRow, type StatusRow } from "@/lib/db";
+import { sql, type DeviceCommandRow, type SnippetRow } from "@/lib/db";
+import { listDevices, pickDevice } from "@/lib/devices";
 import { readJson } from "@/lib/snippets";
 import { parseTypingBody } from "@/lib/validators";
 
@@ -44,39 +44,47 @@ export const POST = withJsonErrors(async (request: Request) => {
     }
   }
 
-  const db = await sql();
-  const presence = await db`SELECT last_seen FROM agent_status WHERE user_id = ${user.id}`;
-  const lastSeen = Number((presence[0] as Pick<StatusRow, "last_seen"> | undefined)?.last_seen) || 0;
-  if (!isExtensionOnline(lastSeen)) {
+  // Commands go to one device: the one the user picked, or the most recently active online device.
+  const devices = await listDevices(user.id);
+  const wanted = typeof body?.deviceId === "string" ? body.deviceId : null;
+  if (wanted && !devices.some((device) => device.id === wanted)) {
+    return Response.json({ error: "That device is no longer signed in. Pick another device.", code: "device_gone" }, { status: 404 });
+  }
+  const device = pickDevice(devices, wanted);
+  if (!device || !device.online) {
     return Response.json(
       {
-        error:
-          "Extension not connected. Open Chrome with the Snippet Desk extension signed in to this account, then try again.",
+        error: device
+          ? `${device.name} is not connected. Open Chrome there, click into a page, and try again.`
+          : "Extension not connected. Open Chrome with the Snippet Desk extension signed in to this account, then try again.",
         code: "extension_offline",
+        deviceId: device?.id || null,
       },
       { status: 409 },
     );
   }
 
+  const db = await sql();
   const createdAt = Date.now();
   await db`
-    INSERT INTO agent_commands (user_id, seq, action, snippet_id, body, created_at)
-    VALUES (${user.id}, 1, ${action}, ${snippetId}, ${snippetBody}, ${createdAt})
-    ON CONFLICT(user_id) DO UPDATE SET
-      seq = agent_commands.seq + 1,
+    INSERT INTO agent_device_commands (user_id, device_id, seq, action, snippet_id, body, created_at)
+    VALUES (${user.id}, ${device.id}, 1, ${action}, ${snippetId}, ${snippetBody}, ${createdAt})
+    ON CONFLICT (user_id, device_id) DO UPDATE SET
+      seq = agent_device_commands.seq + 1,
       action = excluded.action,
       snippet_id = excluded.snippet_id,
       body = excluded.body,
       created_at = excluded.created_at
   `;
-
   const commands = await db`
-    SELECT user_id, seq, action, snippet_id, body, created_at FROM agent_commands WHERE user_id = ${user.id}
+    SELECT seq, action, created_at FROM agent_device_commands WHERE user_id = ${user.id} AND device_id = ${device.id}
   `;
-  const command = commands[0] as CommandRow;
+  const command = commands[0] as Pick<DeviceCommandRow, "seq" | "action" | "created_at">;
   return Response.json({
     seq: Number(command.seq) || 0,
     action: command.action,
+    deviceId: device.id,
+    deviceName: device.name,
     createdAt: Number(command.created_at) || createdAt,
     length: action === "start" && snippetBody ? snippetBody.length : 0,
   });

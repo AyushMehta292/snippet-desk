@@ -1,7 +1,7 @@
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
 import { withJsonErrors } from "@/lib/api";
 import { isUniqueConstraint, sql, type SnippetRow } from "@/lib/db";
-import { readJson, toPublicSnippet } from "@/lib/snippets";
+import { quotaError, readJson, toPublicSnippet } from "@/lib/snippets";
 import { parseSnippet, prefixWarning } from "@/lib/validators";
 
 export const runtime = "nodejs";
@@ -37,6 +37,8 @@ export const PATCH = withJsonErrors(async (request: Request, context: Context) =
   if (others.includes(parsed.value.shortcut)) {
     return Response.json({ error: "That shortcut is already used." }, { status: 409 });
   }
+  const overQuota = await quotaError(user.id, parsed.value.body, id);
+  if (overQuota) return Response.json({ error: overQuota, code: "quota" }, { status: 400 });
 
   const snippet = parsed.value;
   try {

@@ -319,3 +319,18 @@ code { font-family: var(--font-plex), ui-monospace, monospace; font-size: 0.92em
   .snippet-body { min-height: 220px; }
   .auth-card { padding: 22px 16px; }
 }
+
+/* Devices and account-mismatch hint */
+.device-picker select { max-width: 100%; }
+.banner { border: 1px solid var(--accent); background: rgba(184, 67, 31, 0.07); border-radius: 10px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; }
+.banner p { margin: 0; font-size: 14px; }
+.device-mini { margin: 0; padding-left: 18px; font-size: 13px; color: var(--muted); }
+.settings-devices { margin-top: 18px; }
+.device-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.device-list li { display: flex; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; flex-wrap: wrap; }
+.device-info { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 160px; }
+.device-info small { color: var(--muted); }
+.device-actions, .device-rename { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.device-rename { flex: 1; }
+.device-rename input { flex: 1; min-width: 140px; }
+.danger-zone { border-top: 1px solid var(--line); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }

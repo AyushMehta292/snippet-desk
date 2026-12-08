@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { errorText, readResponseJson } from "@/lib/read-response";
-import { LiveButtons, LiveReadout, useLiveControl } from "./live-control";
+import { DevicePicker, LiveButtons, LiveReadout, NoDeviceBanner, useLiveControl } from "./live-control";
 
 type Snippet = {
   id: string;
@@ -244,6 +244,8 @@ export function SnippetDesk() {
         </form>
         <section className="panel editor live-panel" aria-label="Live control">
           <h2>Live control</h2>
+          <NoDeviceBanner live={live} />
+          <DevicePicker live={live} />
           <LiveReadout live={live} compact />
           <p className="lede">
             {draft.id || draft.body ? (

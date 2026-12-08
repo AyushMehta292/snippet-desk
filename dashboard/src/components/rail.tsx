@@ -6,7 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 const links = [
   { href: "/snippets", label: "Snippets" },
   { href: "/control", label: "Live control" },
-  { href: "/settings", label: "Typing" },
+  { href: "/settings", label: "Settings & devices" },
 ];
 
 export function Rail({ email }: { email: string }) {

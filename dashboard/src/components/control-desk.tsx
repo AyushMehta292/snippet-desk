@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { readResponseJson } from "@/lib/read-response";
-import { LiveButtons, LiveReadout, useLiveControl } from "./live-control";
+import { DevicePicker, LiveButtons, LiveReadout, NoDeviceBanner, useLiveControl } from "./live-control";
 
 type Snippet = { id: string; name: string; shortcut: string; body: string };
 
@@ -44,6 +44,8 @@ export function ControlDesk() {
       </div>
       <div className="control-grid">
         <section className="panel editor">
+          <NoDeviceBanner live={live} />
+          <DevicePicker live={live} />
           <LiveReadout live={live} />
           <label className="field">
             <span>Snippet</span>

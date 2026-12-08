@@ -1,16 +1,23 @@
 import { commandTarget, normalizeFrame, sameFrame, shouldReplaceLive, toggleAction } from "./control-logic.js";
 import { DEFAULT_SETTINGS } from "./defaults.js";
+import { ensureDevice } from "./device.js";
 
 const DEFAULT_BASE = "https://snippet-desk.vercel.app";
 
 let token = null;
 let baseUrl = DEFAULT_BASE;
 let email = "";
+// The signed-in account's id. Per-account keys in storage are namespaced with it ("u:<id>:...").
+let userId = "";
+let deviceId = "";
+let deviceName = "";
 let lastSeq = 0;
 let lastFocus = null;
 let activeFrame = null;
 let lastBody = "";
+// Snippet bodies live only in memory. snippetsVersion lets the server skip resending them when unchanged.
 let snippets = [];
+let snippetsVersion = "";
 let notice = "";
 let live = idleLive();
 // Bumped every time the signed-in account changes (login, logout, 401). Work that started under an
@@ -21,9 +28,29 @@ function idleLive() {
   return { sessionState: "idle", detail: "", progressIndex: 0, progressTotal: 0 };
 }
 
-// Storage keys that hold one account's private data. Always wiped when the account changes.
-const ACCOUNT_LOCAL_KEYS = ["lastBody"];
+// Storage keys that hold one account's data. Always wiped when the account changes.
+// "lastBody" and "lastSeq" are the un-namespaced keys older versions used.
+const ACCOUNT_LOCAL_KEYS = ["lastBody", "lastSeq", "userId"];
 const ACCOUNT_SESSION_KEYS = ["lastFocus", "activeFrame"];
+const USER_PREFIX = "u:";
+
+function userKey(name) {
+  return userId ? `${USER_PREFIX}${userId}:${name}` : "";
+}
+
+// Saves per-account values under the current account's namespace. Without an account id, nothing is saved.
+function saveForUser(values) {
+  if (!userId) return Promise.resolve();
+  const namespaced = {};
+  for (const [name, value] of Object.entries(values)) namespaced[userKey(name)] = value;
+  return chrome.storage.local.set(namespaced);
+}
+
+async function removeAllUserKeys() {
+  const everything = (await chrome.storage.local.get(null)) || {};
+  const keys = Object.keys(everything).filter((key) => key.startsWith(USER_PREFIX));
+  if (keys.length) await chrome.storage.local.remove(keys);
+}
 
 function normalizeBase(value) {
   const text = String(value || "").trim();
@@ -43,8 +70,10 @@ function normalizeBase(value) {
 async function clearAccountState({ keepEmail = false, tellTabs = true } = {}) {
   accountEpoch += 1;
   token = null;
+  userId = "";
   if (!keepEmail) email = "";
   lastSeq = 0;
+  snippetsVersion = "";
   lastFocus = null;
   activeFrame = null;
   lastBody = "";
@@ -54,7 +83,7 @@ async function clearAccountState({ keepEmail = false, tellTabs = true } = {}) {
   const removeLocal = ["token", ...ACCOUNT_LOCAL_KEYS, ...(keepEmail ? [] : ["email"])];
   await Promise.all([
     chrome.storage.local.remove(removeLocal),
-    chrome.storage.local.set({ lastSeq: 0 }),
+    removeAllUserKeys(),
     chrome.storage.session.remove(ACCOUNT_SESSION_KEYS),
   ]);
   if (tellTabs) await broadcastSignedOut();
@@ -71,26 +100,37 @@ async function broadcastSignedOut() {
   }
 }
 
-const ready = Promise.all([
-  chrome.storage.local.get(["token", "baseUrl", "email", "lastSeq", "lastBody"]),
-  chrome.storage.session.get(["lastFocus", "activeFrame"]),
-]).then(([stored, session]) => {
+const ready = (async () => {
+  const [stored, session, device] = await Promise.all([
+    chrome.storage.local.get(["token", "baseUrl", "email", "userId"]),
+    chrome.storage.session.get(["lastFocus", "activeFrame"]),
+    ensureDevice(chrome.storage.local),
+  ]);
+  deviceId = device.deviceId;
+  deviceName = device.deviceName;
   token = stored.token || null;
   baseUrl = normalizeBase(stored.baseUrl) || DEFAULT_BASE;
   email = stored.email || "";
-  lastSeq = Number(stored.lastSeq) || 0;
-  lastBody = stored.lastBody || "";
+  userId = token && typeof stored.userId === "string" ? stored.userId : "";
   lastFocus = normalizeFrame(session.lastFocus);
   activeFrame = normalizeFrame(session.activeFrame);
+  // Values from older versions were not namespaced by account; drop them rather than guess the owner.
+  void chrome.storage.local.remove(["lastBody", "lastSeq"]);
   if (!token) {
-    // Signed out, so nothing from an earlier account may linger (older versions left lastBody behind).
-    lastBody = "";
+    // Signed out, so nothing from an earlier account may linger.
     lastFocus = null;
     activeFrame = null;
-    void chrome.storage.local.remove(ACCOUNT_LOCAL_KEYS);
+    void removeAllUserKeys();
+    void chrome.storage.local.remove(["userId"]);
     void chrome.storage.session.remove(ACCOUNT_SESSION_KEYS);
+    return;
   }
-});
+  if (userId) {
+    const mine = await chrome.storage.local.get([userKey("lastBody"), userKey("lastSeq")]);
+    lastBody = mine[userKey("lastBody")] || "";
+    lastSeq = Number(mine[userKey("lastSeq")]) || 0;
+  }
+})();
 
 function persistFrames() {
   return chrome.storage.session.set({ lastFocus, activeFrame });
@@ -144,7 +184,8 @@ async function sync(presence, sender) {
         "Content-Type": "application/json",
         Authorization: `Bearer ${requestToken}`,
       },
-      body: JSON.stringify({ lastSeq, status }),
+      credentials: "omit",
+      body: JSON.stringify({ lastSeq, status, deviceId, snippetsVersion: snippetsVersion || undefined }),
     });
   } catch {
     return { ok: false, reason: "offline" };
@@ -159,10 +200,25 @@ async function sync(presence, sender) {
   const data = await response.json().catch(() => null);
   if (epoch !== accountEpoch) return { ok: false, reason: "signed-out" };
   if (!data) return { ok: false, reason: "http" };
+  if (typeof data.userId === "string" && data.userId) {
+    if (userId && data.userId !== userId) {
+      // The token now belongs to a different account than the one this install knows: start over.
+      await clearAccountState({ keepEmail: false });
+      return { ok: false, reason: "signed-out" };
+    }
+    if (!userId) {
+      // Signed in by an older version: learn the account id now so storage can be namespaced.
+      userId = data.userId;
+      await chrome.storage.local.set({ userId });
+    }
+  }
+  const unchanged = data.snippetsUnchanged === true && typeof data.snippetsVersion === "string";
   return {
     epoch,
     ok: true,
-    snippets: data.snippets || [],
+    unchanged,
+    snippetsVersion: typeof data.snippetsVersion === "string" ? data.snippetsVersion : "",
+    snippets: unchanged ? null : Array.isArray(data.snippets) ? data.snippets : [],
     settings: data.settings || DEFAULT_SETTINGS,
     command: data.command || null,
     seq: Number(data.seq) || 0,
@@ -199,7 +255,7 @@ async function deliver(command, sender, epoch = accountEpoch) {
     activeFrame = target;
     if (typeof command.body === "string") {
       lastBody = command.body;
-      void chrome.storage.local.set({ lastBody });
+      void saveForUser({ lastBody });
     }
     void persistFrames();
   }
@@ -221,8 +277,12 @@ async function deliver(command, sender, epoch = accountEpoch) {
 }
 
 // An empty list is a real answer (the account has no snippets, or they were all deleted).
-function rememberSnippets(next) {
-  if (Array.isArray(next)) snippets = next;
+// `null` means the server said the list is unchanged, so the cached copy stays.
+function rememberSnippets(next, version) {
+  if (Array.isArray(next)) {
+    snippets = next;
+    snippetsVersion = version || "";
+  }
 }
 
 async function toggleTyping() {
@@ -261,7 +321,7 @@ async function toggleTyping() {
       if (epoch !== accountEpoch) return;
       lastBody = body;
       live.sessionState = "typing";
-      void chrome.storage.local.set({ lastBody });
+      void saveForUser({ lastBody });
     } catch {
       if (epoch === accountEpoch) notice = "Could not reach that field. Refresh the page and click it again.";
     }
@@ -275,43 +335,115 @@ async function toggleTyping() {
   }
 }
 
-let syncing = Promise.resolve();
-
-function queueSync(presence, sender) {
-  const run = syncing.then(async () => {
-    const data = await sync(presence, sender);
-    let commandForSender = null;
-    const current = () => data.ok && data.epoch === accountEpoch;
-    if (current() && data.seq > lastSeq) {
-      if (data.command) {
-        const result = await deliver(data.command, sender, data.epoch);
-        commandForSender = result.forSender;
-        if (result.delivered && current()) {
-          lastSeq = data.seq;
-          await chrome.storage.local.set({ lastSeq });
-        }
-      } else {
+// One sync at a time, and at most one waiting behind it. Ticks that arrive while a sync is running
+// share the next one instead of queueing up: a slow network must never build a backlog of syncs,
+// which used to delay commands by several seconds.
+async function runSync(presence, sender) {
+  const data = await sync(presence, sender);
+  let commandForSender = null;
+  const current = () => data.ok && data.epoch === accountEpoch;
+  if (current() && data.seq > lastSeq) {
+    if (data.command) {
+      const result = await deliver(data.command, sender, data.epoch);
+      commandForSender = result.forSender;
+      if (result.delivered && current()) {
         lastSeq = data.seq;
-        await chrome.storage.local.set({ lastSeq });
+        await saveForUser({ lastSeq });
       }
+    } else {
+      lastSeq = data.seq;
+      await saveForUser({ lastSeq });
     }
-    if (current()) rememberSnippets(data.snippets);
-    else commandForSender = null;
-    if (data.ok && !current()) return { ok: false, reason: "signed-out", command: null };
-    return {
-      ok: data.ok,
-      reason: data.reason,
-      snippets: data.snippets,
-      settings: data.settings,
-      command: commandForSender,
-    };
+  }
+  if (current()) rememberSnippets(data.snippets, data.snippetsVersion);
+  else commandForSender = null;
+  if (data.ok && !current()) return { ok: false, reason: "signed-out", sender, command: null };
+  if (!data.ok) return { ok: false, reason: data.reason, sender, command: null };
+  return { ok: true, settings: data.settings, sender, command: commandForSender };
+}
+
+let running = null;
+let waiting = null;
+
+function startSync(presence, sender) {
+  lastSyncStart = Date.now();
+  const run = runSync(presence, sender).finally(() => {
+    if (running === run) running = null;
   });
-  syncing = run.then(
-    () => undefined,
-    () => undefined,
-  );
+  running = run;
   return run;
 }
+
+function requestSync(presence, sender) {
+  if (!running) return startSync(presence, sender);
+  if (waiting) {
+    // Newest presence wins; everyone waiting shares the same next sync.
+    waiting.presence = presence;
+    waiting.sender = sender;
+    return waiting.promise;
+  }
+  const slot = { presence, sender };
+  slot.promise = running
+    .catch(() => undefined)
+    .then(() => {
+      waiting = null;
+      return startSync(slot.presence, slot.sender);
+    });
+  waiting = slot;
+  return slot.promise;
+}
+
+async function queueSync(presence, sender, tabVersion = "") {
+  const result = await requestSync(presence, sender);
+  if (!result.ok) return { ok: false, reason: result.reason, command: null };
+  // A command handed back inline belongs only to the frame that the shared sync ran for.
+  const mine = sameFrame(senderFrame(result.sender), senderFrame(sender));
+  // Pages only get the snippet list when theirs is out of date (or the server has no versions).
+  const tabCurrent = snippetsVersion !== "" && tabVersion === snippetsVersion;
+  return {
+    ok: true,
+    settings: result.settings,
+    command: mine ? result.command : null,
+    snippetsVersion,
+    ...(tabCurrent ? {} : { snippets }),
+  };
+}
+
+// Pages only tick while they are focused. When none is (the target tab is in the background and the
+// dashboard is on another device, or the window lost focus), the worker keeps syncing on its own for a
+// while so commands still arrive within about a second, then backs off to the 30 s alarm.
+const HEARTBEAT_MS = 600;
+const HEARTBEAT_FOR_MS = 5 * 60 * 1000;
+let lastSyncStart = 0;
+let lastActivity = 0;
+// Tests load several copies of this worker; only the copy that owns the current `chrome` keeps beating.
+const ownChrome = globalThis.chrome;
+
+// Runs only when nothing has synced for HEARTBEAT_MS, so a focused page ticking every 400 ms suppresses it.
+function heartbeat() {
+  const now = Date.now();
+  if (globalThis.chrome !== ownChrome) return;
+  if (!token || running || waiting) return;
+  if (now - lastSyncStart < HEARTBEAT_MS) return;
+  if (now - lastActivity > HEARTBEAT_FOR_MS) return;
+  void requestSync(null, null);
+  // An extension API call resets the service worker's idle timer, so Chrome doesn't stop it mid-heartbeat.
+  if (now - lastKeepAlive > 20_000) {
+    lastKeepAlive = now;
+    chrome.runtime.getPlatformInfo?.(() => {});
+  }
+}
+let lastKeepAlive = 0;
+
+const heartbeatTimer = setInterval(() => void ready.then(heartbeat), 200);
+heartbeatTimer?.unref?.();
+chrome.alarms?.create?.("heartbeat", { periodInMinutes: 0.5 });
+chrome.alarms?.onAlarm?.addListener?.((alarm) => {
+  if (alarm?.name !== "heartbeat") return;
+  void ready.then(() => {
+    if (token && !running) void requestSync(null, null);
+  });
+});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   void handle(message, sender).then(sendResponse);
@@ -321,7 +453,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handle(message, sender) {
   await ready;
   if (message?.type === "get-state") {
-    return { email, baseUrl, signedIn: Boolean(token) };
+    return { email, baseUrl, signedIn: Boolean(token), deviceName };
   }
   if (message?.type === "login") {
     // Nothing is saved until the server accepts the password, and the saved token is only ever
@@ -334,7 +466,9 @@ async function handle(message, sender) {
       const response = await fetch(`${nextBase}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: nextEmail, password: message.password }),
+        // No cookies either way: the extension's sign-in must not touch the browser's dashboard session.
+        credentials: "omit",
+        body: JSON.stringify({ email: nextEmail, password: message.password, client: "extension", deviceId, deviceName }),
       });
       data = await response.json().catch(() => ({}));
       if (!response.ok || !data.token) {
@@ -349,12 +483,14 @@ async function handle(message, sender) {
     token = data.token;
     baseUrl = nextBase;
     email = data.user?.email || nextEmail;
-    await chrome.storage.local.set({ token, email, baseUrl, lastSeq: 0 });
+    userId = typeof data.user?.id === "string" ? data.user.id : "";
+    await chrome.storage.local.set({ token, email, baseUrl, ...(userId ? { userId } : {}) });
     if (previous) {
       // Best effort: end the old account's server session at the server that issued it.
       void fetch(`${previous.base}/api/auth/logout`, {
         method: "POST",
         headers: { Authorization: `Bearer ${previous.token}` },
+        credentials: "omit",
       }).catch(() => {});
     }
     return { ok: true, email };
@@ -367,12 +503,14 @@ async function handle(message, sender) {
       await fetch(`${base}/api/auth/logout`, {
         method: "POST",
         headers: { Authorization: `Bearer ${current}` },
+        credentials: "omit",
       }).catch(() => {});
     }
     return { ok: true };
   }
   if (message?.type === "focus") {
     if (sender.tab?.id == null) return { ok: false };
+    lastActivity = Date.now();
     lastFocus = normalizeFrame({ tabId: sender.tab.id, frameId: sender.frameId });
     lastFocus.fieldKind = message.fieldKind || "field";
     lastFocus.host = message.host || "";
@@ -380,7 +518,8 @@ async function handle(message, sender) {
     return { ok: true };
   }
   if (message?.type === "tick") {
-    return queueSync(message.presence, sender);
+    lastActivity = Date.now();
+    return queueSync(message.presence, sender, typeof message.snippetsVersion === "string" ? message.snippetsVersion : "");
   }
   return { ok: false };
 }
