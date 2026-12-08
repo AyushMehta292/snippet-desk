@@ -24,3 +24,8 @@ export function toggleAction(mode) {
   if (mode === "paused") return "resume";
   return "start";
 }
+
+// The worker answers { ok: false, reason: "signed-out" } when there is no token or the server returned 401.
+export function isSignedOutReply(response) {
+  return Boolean(response) && response.ok === false && response.reason === "signed-out";
+}

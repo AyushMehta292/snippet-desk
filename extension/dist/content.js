@@ -1,4 +1,9 @@
 (() => {
+  // extension/src/control-logic.js
+  function isSignedOutReply(response) {
+    return Boolean(response) && response.ok === false && response.reason === "signed-out";
+  }
+
   // extension/src/defaults.js
   var DEFAULT_SETTINGS = {
     minCpm: 280,
@@ -630,6 +635,7 @@
   var actSeq = 0;
   var runToken = 0;
   var chain = Promise.resolve();
+  var signOutCount = 0;
   var presence = {
     focused: false,
     fieldKind: "",
@@ -964,7 +970,20 @@
     },
     true
   );
+  function forgetAccount() {
+    signOutCount += 1;
+    snippets = [];
+    settings = { ...DEFAULT_SETTINGS };
+    if (session.mode === "typing" || session.mode === "paused") {
+      session.stop();
+      report("idle", "");
+    }
+  }
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === "signed-out") {
+      forgetAccount();
+      return;
+    }
     if (message?.type === "session-state") {
       sendResponse({ mode: session.mode });
       return;
@@ -976,8 +995,13 @@
     presence.focused = Boolean(liveTarget()) && document.hasFocus();
     presence.host = location.host;
     try {
+      const signOutsBefore = signOutCount;
       const response = await chrome.runtime.sendMessage({ type: "tick", presence: { ...presence } });
-      if (!response?.ok) return;
+      if (isSignedOutReply(response)) {
+        forgetAccount();
+        return;
+      }
+      if (!response?.ok || signOutsBefore !== signOutCount) return;
       if (response.settings) settings = { ...DEFAULT_SETTINGS, ...response.settings };
       if (Array.isArray(response.snippets)) snippets = response.snippets;
       if (response.command) applyCommand(response.command);

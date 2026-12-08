@@ -1,6 +1,8 @@
-import { getUserFromRequest } from "@/lib/auth";
+import { getUserFromRequest, guardOrigin } from "@/lib/auth";
+import { withJsonErrors } from "@/lib/api";
 import { sql, type CommandRow } from "@/lib/db";
 import { getSettings, listSnippets, readJson } from "@/lib/snippets";
+import { cleanText, clampInt } from "@/lib/validators";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,19 +17,22 @@ type StatusInput = {
   progressTotal?: unknown;
 };
 
-export async function POST(request: Request) {
+export const POST = withJsonErrors(async (request: Request) => {
+  const blocked = guardOrigin(request);
+  if (blocked) return blocked;
   const user = await getUserFromRequest(request);
   if (!user) return Response.json({ error: "Sign in required." }, { status: 401 });
   const body = await readJson(request);
-  const lastSeq = Number(body?.lastSeq) || 0;
-  const status = (body?.status || {}) as StatusInput;
+  const lastSeq = clampInt(body?.lastSeq, 0, Number.MAX_SAFE_INTEGER, 0);
+  const status = (body?.status && typeof body.status === "object" ? body.status : {}) as StatusInput;
   const now = Date.now();
-  const fieldKind = typeof status.fieldKind === "string" ? status.fieldKind.slice(0, 40) : "";
-  const host = typeof status.host === "string" ? status.host.slice(0, 200) : "";
-  const detail = typeof status.detail === "string" ? status.detail.slice(0, 300) : "";
-  const sessionState = typeof status.sessionState === "string" ? status.sessionState.slice(0, 40) : "idle";
-  const progressIndex = Number(status.progressIndex) || 0;
-  const progressTotal = Number(status.progressTotal) || 0;
+  const fieldKind = cleanText(status.fieldKind, 40);
+  const host = cleanText(status.host, 200);
+  const detail = cleanText(status.detail, 300);
+  const sessionState = cleanText(status.sessionState, 40, "idle");
+  // agent_status stores these in INTEGER columns (max 2,147,483,647).
+  const progressIndex = clampInt(status.progressIndex, 0, 1_000_000_000, 0);
+  const progressTotal = clampInt(status.progressTotal, 0, 1_000_000_000, 0);
 
   const db = await sql();
   await db`
@@ -63,4 +68,4 @@ export async function POST(request: Request) {
     snippets: await listSnippets(user.id),
     settings: await getSettings(user.id),
   });
-}
+});
