@@ -1,4 +1,5 @@
 import { getUserFromRequest } from "@/lib/auth";
+import { isExtensionOnline } from "@/lib/agent-status";
 import { sql, type StatusRow } from "@/lib/db";
 
 export const runtime = "nodejs";
@@ -16,7 +17,7 @@ export async function GET(request: Request) {
   const row = rows[0] as StatusRow | undefined;
   const lastSeen = Number(row?.last_seen) || 0;
   return Response.json({
-    online: Boolean(row && Date.now() - lastSeen < 2500),
+    online: Boolean(row && isExtensionOnline(lastSeen)),
     focused: Boolean(row?.focused),
     fieldKind: row?.field_kind || "",
     host: row?.host || "",
@@ -25,5 +26,6 @@ export async function GET(request: Request) {
     progressIndex: Number(row?.progress_index) || 0,
     progressTotal: Number(row?.progress_total) || 0,
     lastSeen,
+    now: Date.now(),
   });
 }

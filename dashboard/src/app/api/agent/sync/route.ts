@@ -1,4 +1,5 @@
 import { getUserFromRequest } from "@/lib/auth";
+import { COMMAND_TTL_MS } from "@/lib/agent-status";
 import { sql, type CommandRow } from "@/lib/db";
 import { getSettings, listSnippets, readJson } from "@/lib/snippets";
 
@@ -51,7 +52,7 @@ export async function POST(request: Request) {
     SELECT user_id, seq, action, snippet_id, body, created_at FROM agent_commands WHERE user_id = ${user.id}
   `;
   const command = commands[0] as CommandRow | undefined;
-  const fresh = Boolean(command && now - Number(command.created_at) < 15_000);
+  const fresh = Boolean(command && now - Number(command.created_at) < COMMAND_TTL_MS);
   const seq = Number(command?.seq) || 0;
 
   return Response.json({
