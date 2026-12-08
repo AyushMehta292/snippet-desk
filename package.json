@@ -9,6 +9,7 @@
     "lint": "npm run lint --prefix dashboard"
   },
   "devDependencies": {
-    "esbuild": "^0.25.11"
+    "esbuild": "^0.25.11",
+    "jsdom": "^31.0.1"
   }
 }

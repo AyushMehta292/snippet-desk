@@ -222,6 +222,8 @@ async function sync(presence, sender) {
     settings: data.settings || DEFAULT_SETTINGS,
     command: data.command || null,
     seq: Number(data.seq) || 0,
+    // Which device the server thinks it is talking to (the session's). A command for another device is never typed.
+    deviceId: typeof data.deviceId === "string" ? data.deviceId : "",
   };
 }
 
@@ -342,8 +344,16 @@ async function runSync(presence, sender) {
   const data = await sync(presence, sender);
   let commandForSender = null;
   const current = () => data.ok && data.epoch === accountEpoch;
+  // Each command is handed over at most once: only while the server's seq is newer than the last one handed
+  // over, only if it was addressed to the device this session belongs to, and (below) to exactly one frame.
+  // (The session's device can differ from the local id for a session made by an older version.)
+  const forThisDevice = !data.command?.deviceId || !data.deviceId || data.command.deviceId === data.deviceId;
   if (current() && data.seq > lastSeq) {
-    if (data.command) {
+    if (data.command && !forThisDevice) {
+      // Not ours: skip it without typing, but do not keep asking for it.
+      lastSeq = data.seq;
+      await saveForUser({ lastSeq });
+    } else if (data.command) {
       const result = await deliver(data.command, sender, data.epoch);
       commandForSender = result.forSender;
       if (result.delivered && current()) {

@@ -15,6 +15,10 @@ let cachedSnap = null;
 let bridgeBroken = false;
 let actSeq = 0;
 let runToken = 0;
+// Ids of the remote commands this page has already acted on. A command can reach a page more than once
+// (a tick answer and a message from the worker, a retry after a slow sync); it must only act once.
+const seenCommands = [];
+const SEEN_LIMIT = 50;
 let chain = Promise.resolve();
 // Bumped whenever the account signs out, so a tick answered before that cannot bring old data back.
 let signOutCount = 0;
@@ -295,8 +299,17 @@ async function expand(match) {
   }
 }
 
+function alreadySeen(command) {
+  if (typeof command.id !== "string" || command.id === "") return false;
+  if (seenCommands.includes(command.id)) return true;
+  seenCommands.push(command.id);
+  if (seenCommands.length > SEEN_LIMIT) seenCommands.shift();
+  return false;
+}
+
 function applyCommand(command) {
   if (!command) return;
+  if (alreadySeen(command)) return;
   if (command.action === "pause") {
     session.pause();
     if (session.mode === "paused") report("paused", "Paused");
