@@ -1,15 +1,16 @@
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
 import { isExtensionOnline } from "@/lib/agent-status";
-import { parseTypingBody } from "@/lib/command-body";
+import { withJsonErrors } from "@/lib/api";
 import { sql, type CommandRow, type SnippetRow, type StatusRow } from "@/lib/db";
 import { readJson } from "@/lib/snippets";
+import { parseTypingBody } from "@/lib/validators";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const ACTIONS = new Set(["start", "pause", "resume", "stop"]);
 
-export async function POST(request: Request) {
+export const POST = withJsonErrors(async (request: Request) => {
   const blocked = guardOrigin(request);
   if (blocked) return blocked;
   const user = await getUserFromRequest(request);
@@ -79,4 +80,4 @@ export async function POST(request: Request) {
     createdAt: Number(command.created_at) || createdAt,
     length: action === "start" && snippetBody ? snippetBody.length : 0,
   });
-}
+});

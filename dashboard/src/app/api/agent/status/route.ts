@@ -1,11 +1,12 @@
 import { getUserFromRequest } from "@/lib/auth";
 import { isExtensionOnline } from "@/lib/agent-status";
+import { withJsonErrors } from "@/lib/api";
 import { sql, type StatusRow } from "@/lib/db";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET(request: Request) {
+export const GET = withJsonErrors(async (request: Request) => {
   const user = await getUserFromRequest(request);
   if (!user) return Response.json({ error: "Sign in required." }, { status: 401 });
   const db = await sql();
@@ -28,4 +29,4 @@ export async function GET(request: Request) {
     lastSeen,
     now: Date.now(),
   });
-}
+});

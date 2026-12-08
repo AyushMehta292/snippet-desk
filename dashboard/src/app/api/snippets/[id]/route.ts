@@ -1,4 +1,5 @@
 import { getUserFromRequest, guardOrigin } from "@/lib/auth";
+import { withJsonErrors } from "@/lib/api";
 import { isUniqueConstraint, sql, type SnippetRow } from "@/lib/db";
 import { readJson, toPublicSnippet } from "@/lib/snippets";
 import { parseSnippet, prefixWarning } from "@/lib/validators";
@@ -18,7 +19,7 @@ async function loadOwned(userId: string, id: string) {
   return rows[0] as SnippetRow | undefined;
 }
 
-export async function PATCH(request: Request, context: Context) {
+export const PATCH = withJsonErrors(async (request: Request, context: Context) => {
   const blocked = guardOrigin(request);
   if (blocked) return blocked;
   const user = await getUserFromRequest(request);
@@ -55,9 +56,9 @@ export async function PATCH(request: Request, context: Context) {
     snippet: row ? toPublicSnippet(row) : null,
     warning: prefixWarning(parsed.value.shortcut, others),
   });
-}
+});
 
-export async function DELETE(request: Request, context: Context) {
+export const DELETE = withJsonErrors(async (request: Request, context: Context) => {
   const blocked = guardOrigin(request);
   if (blocked) return blocked;
   const user = await getUserFromRequest(request);
@@ -67,4 +68,4 @@ export async function DELETE(request: Request, context: Context) {
   const removed = await db`DELETE FROM snippets WHERE id = ${id} AND user_id = ${user.id} RETURNING id`;
   if (removed.length === 0) return Response.json({ error: "Snippet not found." }, { status: 404 });
   return Response.json({ ok: true });
-}
+});

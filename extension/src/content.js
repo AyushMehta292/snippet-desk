@@ -1,3 +1,4 @@
+import { isSignedOutReply } from "./control-logic.js";
 import { DEFAULT_SETTINGS } from "./defaults.js";
 import { caretFrom, editableFrom, focusEditable, snapshotEditable, suggestionsOpen } from "./editors.js";
 import { eraseSuffix, typeSnippet, TypingSession } from "./engine.js";
@@ -13,6 +14,8 @@ let bridgeBroken = false;
 let actSeq = 0;
 let runToken = 0;
 let chain = Promise.resolve();
+// Bumped whenever the account signs out, so a tick answered before that cannot bring old data back.
+let signOutCount = 0;
 
 const presence = {
   focused: false,
@@ -370,7 +373,22 @@ document.addEventListener(
   true,
 );
 
+// Forget the signed-in account's snippets and settings, and stop anything still being typed from them.
+function forgetAccount() {
+  signOutCount += 1;
+  snippets = [];
+  settings = { ...DEFAULT_SETTINGS };
+  if (session.mode === "typing" || session.mode === "paused") {
+    session.stop();
+    report("idle", "");
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "signed-out") {
+    forgetAccount();
+    return;
+  }
   if (message?.type === "session-state") {
     sendResponse({ mode: session.mode });
     return;
@@ -383,8 +401,13 @@ async function tick(force = false) {
   presence.focused = Boolean(liveTarget()) && document.hasFocus();
   presence.host = location.host;
   try {
+    const signOutsBefore = signOutCount;
     const response = await chrome.runtime.sendMessage({ type: "tick", presence: { ...presence } });
-    if (!response?.ok) return;
+    if (isSignedOutReply(response)) {
+      forgetAccount();
+      return;
+    }
+    if (!response?.ok || signOutsBefore !== signOutCount) return;
     if (response.settings) settings = { ...DEFAULT_SETTINGS, ...response.settings };
     if (Array.isArray(response.snippets)) snippets = response.snippets;
     if (response.command) applyCommand(response.command);
